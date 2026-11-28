@@ -40,6 +40,34 @@ const IGNORED_UNIX_FS_TYPES: &[&str] = &[
     "devtmpfs",
     "efivarfs",
     "fdescfs",
+    "fuse.afpfs",
+    "fuse.blobfuse",
+    "fuse.blobfuse2",
+    "fuse.ceph",
+    "fuse.cifs",
+    "fuse.curlftpfs",
+    "fuse.davfs",
+    "fuse.dropbox",
+    "fuse.ftpfs",
+    "fuse.gcsfuse",
+    "fuse.gdrive",
+    "fuse.glusterfs",
+    "fuse.goofys",
+    "fuse.gvfsd-fuse",
+    "fuse.httpfs",
+    "fuse.httpfs2",
+    "fuse.kio-fuse",
+    "fuse.lxcfs",
+    "fuse.nfs",
+    "fuse.onedrive",
+    "fuse.portal",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.sftp",
+    "fuse.smbnetfs",
+    "fuse.snapfuse",
+    "fuse.sshfs",
+    "fuse.webdav",
     "fusectl",
     "glusterfs",
     "hugetlbfs",
@@ -114,17 +142,17 @@ pub fn should_include_unix_disk(
         return false;
     }
     let fs_lower = fs_type.trim().to_ascii_lowercase();
-    // Exclude virtual kernel filesystems, network filesystems, and userspace `fuse.*` mounts
-    // (such as `fuse.sshfs`, `fuse.rclone`, `fuse.gvfsd-fuse`) while preserving local block-backed
-    // `fuseblk` mounts (for example NTFS/exFAT partitions on `/dev/*`).
-    if IGNORED_UNIX_FS_TYPES.contains(&fs_lower.as_str()) || fs_lower.starts_with("fuse.") {
+    // Exclude virtual kernel filesystems, network filesystems, and remote/virtual FUSE types
+    // (`fuse.sshfs`, `fuse.rclone`, `fuse.gvfsd-fuse`, etc.) while preserving local filesystems
+    // such as `fuseblk` (`/dev/*`) and local encrypted FUSE mounts (`fuse.gocryptfs`).
+    if IGNORED_UNIX_FS_TYPES.contains(&fs_lower.as_str()) {
         return false;
     }
     if device_name.starts_with("/dev/loop")
         || device_name.starts_with("map ")
         || device_name.starts_with("//")
         || device_name.eq_ignore_ascii_case("none")
-        || (!device_name.starts_with("/dev/")
+        || (!device_name.starts_with('/')
             && (device_name.contains(":/") || device_name.contains('@')))
     {
         return false;
@@ -425,6 +453,88 @@ pub fn parse_linux_procs_running(proc_stat: &str) -> Option<u32> {
     None
 }
 
+/// Unescapes standard octal escape sequences (`\040`, `\011`, `\012`, `\134`) from `/proc/mounts`.
+pub fn unescape_proc_mount_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Parses Linux `/proc/mounts` lines into `(device_name, mount_point, fs_type)` tuples so
+/// excluded remote mounts can be filtered *before* issuing any blocking `statvfs(2)` call.
+pub fn parse_linux_proc_mounts(contents: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(dev), Some(mount), Some(fs_type)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        out.push((
+            unescape_proc_mount_field(dev),
+            unescape_proc_mount_field(mount),
+            unescape_proc_mount_field(fs_type),
+        ));
+    }
+    out
+}
+
+/// Sums cumulative `(read_bytes, write_bytes)` from Linux `/proc/diskstats` across the specified
+/// whole physical block devices (512-byte kernel sectors, zero partition double-counting).
+pub fn parse_linux_diskstats_totals<S: std::hash::BuildHasher>(
+    contents: &str,
+    physical_devices: &std::collections::HashSet<String, S>,
+) -> (u64, u64) {
+    let mut read_bytes = 0u64;
+    let mut write_bytes = 0u64;
+    for line in contents.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let dev_name = fields[2];
+        if !physical_devices.contains(dev_name) {
+            continue;
+        }
+        let sectors_read = fields[5].parse::<u64>().unwrap_or(0);
+        let sectors_written = fields[9].parse::<u64>().unwrap_or(0);
+        read_bytes = read_bytes.saturating_add(sectors_read.saturating_mul(512));
+        write_bytes = write_bytes.saturating_add(sectors_written.saturating_mul(512));
+    }
+    (read_bytes, write_bytes)
+}
+
 #[cfg(unix)]
 mod live {
     use std::collections::HashMap;
@@ -448,7 +558,10 @@ mod live {
         normalize_unix_proc_cpu_pct, should_include_unix_interface, stable_interface_luid,
     };
     #[cfg(target_os = "linux")]
-    use super::{parse_linux_meminfo_commit, parse_linux_procs_running};
+    use super::{
+        parse_linux_diskstats_totals, parse_linux_meminfo_commit, parse_linux_proc_mounts,
+        parse_linux_procs_running,
+    };
     #[cfg(target_os = "linux")]
     use crate::cpu::RunQueueEwma;
     use crate::math::clamped_rate_per_sec;
@@ -619,18 +732,109 @@ mod live {
         out
     }
 
+    #[cfg(target_os = "linux")]
+    fn list_linux_physical_block_devices() -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Ok(entries) = std::fs::read_dir("/sys/block") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Whole hardware/virtio block devices expose `/sys/block/<dev>/device`, excluding
+            // loop, ram, zram, and device-mapper (`dm-*`) virtual wrappers that would double-count.
+            if entry.path().join("device").exists() {
+                out.insert(name);
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_diskstats_io() -> Option<(u64, u64)> {
+        let devices = list_linux_physical_block_devices();
+        if devices.is_empty() {
+            return None;
+        }
+        let contents = std::fs::read_to_string("/proc/diskstats").ok()?;
+        Some(parse_linux_diskstats_totals(&contents, &devices))
+    }
+
+    /// Samples local Linux mounts by reading `/proc/mounts` and applying `should_include_unix_disk`
+    /// *before* calling `statvfs(2)` so hung remote mounts (`fuse.sshfs`, `nfs`, `cifs`, etc.) are
+    /// never probed and cannot stall the Agent.
+    #[cfg(target_os = "linux")]
+    fn sample_linux_agent_disks(
+        prev_io_totals: &mut Option<(u64, u64)>,
+        elapsed_ms: u64,
+    ) -> (DataState<f32>, DataState<btop_model::DiskIoRate>) {
+        let mounts_text = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let mut raw = Vec::new();
+        for (device_name, mount_point, fs_type) in parse_linux_proc_mounts(&mounts_text) {
+            // Pre-filter with sentinel nonzero size before touching the filesystem with `statvfs`.
+            if !should_include_unix_disk(&mount_point, &fs_type, &device_name, 1) {
+                continue;
+            }
+            let Some((total_bytes, available_bytes)) =
+                btop_sys::unix_statvfs_bytes(std::path::Path::new(&mount_point))
+            else {
+                continue;
+            };
+            raw.push(RawUnixDisk {
+                device_name,
+                mount_point,
+                fs_type,
+                total_bytes,
+                available_bytes,
+                read_bytes_per_sec: None,
+                write_bytes_per_sec: None,
+            });
+        }
+        let disks = deduplicate_unix_disks(raw);
+        let (disk_max_used_pct, _) = crate::agent::summarize_disks_for_node_sample(&disks, true);
+
+        let disk_io = match read_linux_diskstats_io() {
+            Some((curr_r, curr_w)) => {
+                let prev = *prev_io_totals;
+                *prev_io_totals = Some((curr_r, curr_w));
+                if elapsed_ms == 0 {
+                    DataState::WarmingUp
+                } else {
+                    match disk_io_rate_bytes_per_sec(prev, curr_r, curr_w, elapsed_ms) {
+                        (Some(read_bytes_per_sec), Some(write_bytes_per_sec)) => {
+                            DataState::Available(btop_model::DiskIoRate {
+                                read_bytes_per_sec,
+                                write_bytes_per_sec,
+                            })
+                        }
+                        _ if prev.is_none() => DataState::WarmingUp,
+                        _ => DataState::Unavailable(
+                            crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned(),
+                        ),
+                    }
+                }
+            }
+            None => DataState::Unavailable(crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned()),
+        };
+
+        (disk_max_used_pct, disk_io)
+    }
+
     /// Lightweight Linux and macOS Fleet Agent collector polling strictly CPU usage, memory,
     /// disks, and physical network interfaces without touching processes or users.
     #[derive(Debug)]
     pub struct UnixAgentCollector {
         sys: System,
+        #[cfg(not(target_os = "linux"))]
         disks: Disks,
         networks: Networks,
         cpu_baseline_at: Instant,
         cpu_measured: bool,
         last_sample_at: Instant,
         prev_net_totals: HashMap<String, (u64, u64)>,
+        #[cfg(not(target_os = "linux"))]
         prev_disk_totals: HashMap<String, (u64, u64)>,
+        #[cfg(target_os = "linux")]
+        prev_disk_io_totals: Option<(u64, u64)>,
     }
 
     impl UnixAgentCollector {
@@ -641,6 +845,7 @@ mod live {
             let sys = System::new_with_specifics(initial_refresh).map_err(|err| {
                 CollectError::Platform(format!("sysinfo agent system init failed: {err}"))
             })?;
+            #[cfg(not(target_os = "linux"))]
             let disks =
                 Disks::new_with_refreshed_list_specifics(disk_refresh_kind()).map_err(|err| {
                     CollectError::Platform(format!("sysinfo agent disks init failed: {err}"))
@@ -658,6 +863,7 @@ mod live {
                     )
                 })
                 .collect();
+            #[cfg(not(target_os = "linux"))]
             let prev_disk_totals = disks
                 .iter()
                 .map(|disk| {
@@ -668,17 +874,23 @@ mod live {
                     )
                 })
                 .collect();
+            #[cfg(target_os = "linux")]
+            let prev_disk_io_totals = read_linux_diskstats_io();
 
             let now = Instant::now();
             Ok(Self {
                 sys,
+                #[cfg(not(target_os = "linux"))]
                 disks,
                 networks,
                 cpu_baseline_at: now,
                 cpu_measured: false,
                 last_sample_at: now,
                 prev_net_totals,
+                #[cfg(not(target_os = "linux"))]
                 prev_disk_totals,
+                #[cfg(target_os = "linux")]
+                prev_disk_io_totals,
             })
         }
 
@@ -716,9 +928,15 @@ mod live {
                 None,
             );
 
-            let disks = sample_unix_disks(&mut self.disks, &mut self.prev_disk_totals, elapsed_ms);
+            #[cfg(target_os = "linux")]
             let (disk_max_used_pct, disk_io) =
-                crate::agent::summarize_disks_for_node_sample(&disks, elapsed_ms > 0);
+                sample_linux_agent_disks(&mut self.prev_disk_io_totals, elapsed_ms);
+            #[cfg(not(target_os = "linux"))]
+            let (disk_max_used_pct, disk_io) = {
+                let disks =
+                    sample_unix_disks(&mut self.disks, &mut self.prev_disk_totals, elapsed_ms);
+                crate::agent::summarize_disks_for_node_sample(&disks, elapsed_ms > 0)
+            };
 
             let ifaces =
                 sample_unix_networks(&mut self.networks, &mut self.prev_net_totals, elapsed_ms);
@@ -1147,7 +1365,14 @@ mod tests {
             "/dev/nvme1n1p1",
             1_000_000_000_000
         ));
-        // Remote network and userspace FUSE mounts must be excluded from local storage metrics
+        // Local userspace FUSE volumes such as gocryptfs must remain included
+        assert!(should_include_unix_disk(
+            "/mnt/vault",
+            "fuse.gocryptfs",
+            "/home/franz/.vault",
+            500_000_000_000
+        ));
+        // Remote network and remote FUSE mounts must be excluded from local storage metrics
         assert!(!should_include_unix_disk(
             "/mnt/remote",
             "fuse.sshfs",
@@ -1172,7 +1397,38 @@ mod tests {
             "gdrive:",
             500_000_000_000
         ));
+    }
 
+    #[test]
+    fn parses_linux_proc_mounts_and_diskstats_totals() {
+        let mounts = parse_linux_proc_mounts(
+            "/dev/nvme0n1p2 / ext4 rw 0 0\n\
+             /dev/sdb1 /mnt/My\\040Drive ext4 rw 0 0\n\
+             franz@nas:/srv /mnt/remote fuse.sshfs rw 0 0\n",
+        );
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[1].1, "/mnt/My Drive");
+        assert!(!should_include_unix_disk(
+            &mounts[2].1,
+            &mounts[2].2,
+            &mounts[2].0,
+            1
+        ));
+
+        let mut phys = std::collections::HashSet::new();
+        phys.insert("nvme0n1".to_owned());
+        let (r_bytes, w_bytes) = parse_linux_diskstats_totals(
+            " 259 0 nvme0n1 10 0 200 1 20 0 400 2 0 1 1\n\
+              259 1 nvme0n1p1 10 0 200 1 20 0 400 2 0 1 1\n\
+               7 0 loop0 5 0 100 0 0 0 0 0 0 0 0\n",
+            &phys,
+        );
+        assert_eq!(r_bytes, 200 * 512);
+        assert_eq!(w_bytes, 400 * 512);
+    }
+
+    #[test]
+    fn filters_noisy_unix_system_mounts() {
         assert!(!should_include_unix_disk(
             "/run",
             "tmpfs",

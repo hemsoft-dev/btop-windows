@@ -20,6 +20,7 @@ use core::mem::{offset_of, size_of};
 
 pub use disk::{
     RawDiskPerformance, RawFixedDrive, enumerate_fixed_drives, query_physical_drive_performance,
+    unix_statvfs_bytes,
 };
 pub use gpu::{
     GpuPdhMetrics, GpuPdhQuery, GpuPdhSample, MAX_GPUS, RawGpuAdapter,

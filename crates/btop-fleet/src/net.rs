@@ -129,6 +129,45 @@ fn has_tailscale_name(addr: &LocalInterfaceAddr) -> bool {
         || addr.description.to_ascii_lowercase().contains("tailscale")
 }
 
+/// Validates an explicit `--bind` address against local interface ownership:
+/// - Loopback (`127.0.0.1` / `::1`) is always allowed for Tailscale Serve users.
+/// - Non-loopback addresses must both lie inside Tailscale CIDR ranges AND belong to a verified
+///   local Tailscale interface (rejecting unrelated LAN or non-Tailscale VPN CGNAT interfaces).
+pub fn validate_explicit_bind_addr(
+    addr: SocketAddr,
+    local_addrs: &[LocalInterfaceAddr],
+) -> Result<SocketAddr, FleetError> {
+    let validated = validate_bind_addr(addr)?;
+    let ip = validated.ip();
+    if ip.is_loopback() {
+        return Ok(validated);
+    }
+    let p2p_with_ts_v6: HashSet<&str> = local_addrs
+        .iter()
+        .filter(|entry| {
+            entry.is_point_to_point
+                && !entry.interface_name.is_empty()
+                && matches!(canonicalize_ip(entry.ip), IpAddr::V6(v6) if is_tailscale_ipv6(v6))
+        })
+        .map(|entry| entry.interface_name.as_str())
+        .collect();
+
+    let owned_by_tailscale = local_addrs.iter().any(|entry| {
+        canonicalize_ip(entry.ip) == ip
+            && (has_tailscale_name(entry)
+                || (entry.is_point_to_point
+                    && p2p_with_ts_v6.contains(entry.interface_name.as_str())))
+    });
+
+    if !owned_by_tailscale {
+        return Err(FleetError::ForbiddenBindAddr {
+            addr: validated.to_string(),
+            reason: "explicit non-loopback address is not assigned to a verified local Tailscale interface".to_owned(),
+        });
+    }
+    Ok(validated)
+}
+
 /// Deterministically picks the best Tailscale interface address from `candidates`, preferring
 /// Tailscale IPv4 (`100.64.0.0/10`) over Tailscale IPv6 (`fd7a:115c:a1e0::/48`).
 ///
@@ -360,6 +399,20 @@ mod tests {
         assert_eq!(
             select_tailscale_bind_ip(&v6_only),
             Some("fd7a:115c:a1e0::42".parse().expect("v6 ts"))
+        );
+
+        // Explicit --bind rejects CGNAT IP on non-Tailscale interface while permitting verified
+        // Tailscale interfaces and loopback.
+        assert!(
+            validate_explicit_bind_addr("100.64.0.1:9127".parse().expect("cgnat"), &linux_addrs)
+                .is_err()
+        );
+        assert!(
+            validate_explicit_bind_addr("100.97.164.73:9127".parse().expect("ts"), &linux_addrs)
+                .is_ok()
+        );
+        assert!(
+            validate_explicit_bind_addr("127.0.0.1:9127".parse().expect("lo"), &non_ts).is_ok()
         );
     }
 

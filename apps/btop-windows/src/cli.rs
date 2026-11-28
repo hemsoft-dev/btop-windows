@@ -15,7 +15,8 @@ use btop_collect::{LiveNodeCollector, NodeSampleSource, ReplaySource, SnapshotSo
 use btop_config::Config;
 use btop_fleet::{
     AgentMetadata, AgentServer, BackoffConfig, FleetError, LocalInterfaceAddr, RingConfig,
-    ServerConfig, SharedRing, resolve_tailscale_bind_addr_with_backoff, validate_bind_addr,
+    ServerConfig, SharedRing, TailscaleBindOptions, start_tailscale_server_with_backoff,
+    validate_bind_addr, validate_explicit_bind_addr,
 };
 use btop_model::{
     DEFAULT_AGENT_INTERVAL_SECS, DEFAULT_AGENT_RETENTION_MINS, DEFAULT_FLEET_PORT, HeadlessQuery,
@@ -559,39 +560,69 @@ fn has_conflicting_agent_top_level_flags(cli: &Cli) -> bool {
         || cli.schema.is_some()
 }
 
-fn resolve_agent_bind_addr<W>(
+fn discover_local_fleet_addrs() -> Result<Vec<LocalInterfaceAddr>, String> {
+    enumerate_local_interface_addrs().map(|addrs| {
+        addrs
+            .into_iter()
+            .map(|a| LocalInterfaceAddr {
+                interface_name: a.interface_name,
+                description: a.description,
+                is_point_to_point: a.is_point_to_point,
+                ip: a.ip,
+            })
+            .collect()
+    })
+}
+
+fn start_agent_server<W>(
     bin_name: &str,
     args: &AgentArgs,
-    stop_flag: &AtomicBool,
+    shared: &SharedRing,
+    stop_flag: &Arc<AtomicBool>,
     waiter: &mut W,
-) -> Result<SocketAddr, ExitCode>
+) -> Result<AgentServer, ExitCode>
 where
     W: FnMut(Duration) -> bool,
 {
     if let Some(addr) = args.bind {
-        return validate_bind_addr(addr).map_err(|err| {
+        let prechecked = validate_bind_addr(addr).map_err(|err| {
             eprintln!("error: {err}");
             ExitCode::from(2)
+        })?;
+        let local_addrs = if prechecked.ip().is_loopback() {
+            Vec::new()
+        } else {
+            discover_local_fleet_addrs().map_err(|err| {
+                eprintln!("error: failed to verify Tailscale interface ownership: {err}");
+                ExitCode::FAILURE
+            })?
+        };
+        let validated = validate_explicit_bind_addr(prechecked, &local_addrs).map_err(|err| {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        })?;
+        return AgentServer::start(
+            validated,
+            shared,
+            Arc::clone(stop_flag),
+            ServerConfig::default(),
+        )
+        .map_err(|err| {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
         });
     }
+
     let port = args.port.unwrap_or(DEFAULT_FLEET_PORT);
-    resolve_tailscale_bind_addr_with_backoff(
-        port,
-        BackoffConfig::default(),
-        stop_flag,
-        || {
-            enumerate_local_interface_addrs().map(|addrs| {
-                addrs
-                    .into_iter()
-                    .map(|a| LocalInterfaceAddr {
-                        interface_name: a.interface_name,
-                        description: a.description,
-                        is_point_to_point: a.is_point_to_point,
-                        ip: a.ip,
-                    })
-                    .collect()
-            })
+    start_tailscale_server_with_backoff(
+        TailscaleBindOptions {
+            port,
+            server: ServerConfig::default(),
+            backoff: BackoffConfig::default(),
         },
+        shared,
+        stop_flag,
+        discover_local_fleet_addrs,
         waiter,
         |attempt, delay, err| {
             if attempt == 1 || attempt % 5 == 0 {
@@ -636,37 +667,31 @@ fn run_agent(bin_name: &str, args: &AgentArgs) -> ExitCode {
     };
 
     let (stop_flag, mut waiter) = setup_interruptible_wait();
-    let bind_addr = match resolve_agent_bind_addr(bin_name, args, &stop_flag, &mut waiter) {
-        Ok(addr) => addr,
+    let shared = SharedRing::new(ring_cfg, AgentMetadata::current(env!("CARGO_PKG_VERSION")));
+    let server = match start_agent_server(bin_name, args, &shared, &stop_flag, &mut waiter) {
+        Ok(srv) => srv,
         Err(code) => return code,
     };
 
     let mut collector = match LiveNodeCollector::new() {
         Ok(c) => c,
         Err(err) => {
+            server.shutdown();
             eprintln!("error: failed to initialize fleet agent collector: {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let shared = SharedRing::new(ring_cfg, AgentMetadata::current(env!("CARGO_PKG_VERSION")));
-    let server = match AgentServer::start(
-        bind_addr,
-        &shared,
-        Arc::clone(&stop_flag),
-        ServerConfig::default(),
-    ) {
-        Ok(srv) => srv,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut last_sample_mono = Instant::now();
+    let mut prev_start_mono = Instant::now();
+    let mut prev_start_ts_ms = shared.now_ms();
     let warmup = Duration::from_millis(250).min(Duration::from_millis(ring_cfg.interval_ms()));
     if waiter(warmup) {
-        collect_and_record_agent_sample(&mut collector, &shared, &mut last_sample_mono);
+        collect_and_record_agent_sample(
+            &mut collector,
+            &shared,
+            &mut prev_start_mono,
+            &mut prev_start_ts_ms,
+        );
     }
 
     if !stop_flag.load(Ordering::SeqCst) {
@@ -683,33 +708,45 @@ fn run_agent(bin_name: &str, args: &AgentArgs) -> ExitCode {
         if !waiter(interval) {
             break;
         }
-        collect_and_record_agent_sample(&mut collector, &shared, &mut last_sample_mono);
+        collect_and_record_agent_sample(
+            &mut collector,
+            &shared,
+            &mut prev_start_mono,
+            &mut prev_start_ts_ms,
+        );
     }
 
     server.shutdown();
     ExitCode::SUCCESS
 }
 
-/// Samples the host first and stamps both the Agent clock and monotonic elapsed time *after*
-/// collection finishes so a host suspend occurring mid-collection is detected on the affected
-/// tick (dropping its stale rate deltas) rather than leaking into `Available` and mis-flagging
-/// the following post-resume tick.
+/// Brackets host sampling with pre-collection and post-collection timestamps so every subsystem's
+/// delta span is upper-bounded by `post(k) - pre(k - 1)` across both monotonic and Agent wall
+/// clocks. If a host suspends between two subsystem counter reads during tick `k`, both tick `k`
+/// and tick `k + 1` drop stale rate deltas until every subsystem has a fresh post-wake baseline.
 fn collect_and_record_agent_sample(
     collector: &mut LiveNodeCollector,
     shared: &SharedRing,
-    last_sample_mono: &mut Instant,
+    prev_start_mono: &mut Instant,
+    prev_start_ts_ms: &mut u64,
 ) {
+    let pre_mono = Instant::now();
+    let pre_ts_ms = shared.now_ms();
     if let Ok(mut sample) = collector.next_node_sample(0) {
         let post_mono = Instant::now();
-        let mono_elapsed = u64::try_from(
+        let post_ts_ms = shared.next_sample_timestamp_ms();
+        let mono_span = u64::try_from(
             post_mono
-                .saturating_duration_since(*last_sample_mono)
+                .saturating_duration_since(*prev_start_mono)
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
-        sample.timestamp_ms = shared.next_sample_timestamp_ms();
-        *last_sample_mono = post_mono;
-        shared.push_sample(sample, Some(mono_elapsed));
+        let clock_span = post_ts_ms.saturating_sub(*prev_start_ts_ms);
+        let effective_span = mono_span.max(clock_span);
+        sample.timestamp_ms = post_ts_ms;
+        *prev_start_mono = pre_mono;
+        *prev_start_ts_ms = pre_ts_ms;
+        shared.push_sample(sample, Some(effective_span));
     }
 }
 

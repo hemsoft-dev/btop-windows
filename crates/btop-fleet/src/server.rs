@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use btop_model::{FLEET_SCHEMA_VERSION, FleetSamplesResponse, NodeSample};
 
 use crate::FleetError;
-use crate::net::{is_allowed_peer_ip, validate_bind_addr};
+use crate::net::{
+    BackoffConfig, LocalInterfaceAddr, is_allowed_peer_ip, select_tailscale_bind_ip,
+    validate_bind_addr,
+};
 use crate::ring::{AgentClock, Ring, RingConfig};
 
 /// Maximum HTTP request bytes accepted before rejecting with `413 Payload Too Large`.
@@ -85,6 +88,15 @@ impl SharedRing {
                 meta,
             })),
         }
+    }
+
+    /// Advances and returns the current Agent clock reading in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clock.now_ms()
     }
 
     /// Returns the next strictly monotonic sample timestamp from the Agent's own clock.
@@ -484,6 +496,78 @@ impl Drop for AgentServer {
     }
 }
 
+/// Options for [`start_tailscale_server_with_backoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailscaleBindOptions {
+    pub port: u16,
+    pub server: ServerConfig,
+    pub backoff: BackoffConfig,
+}
+
+/// Discovers a verified local Tailscale address and starts an [`AgentServer`], retrying with
+/// exponential backoff both while Tailscale is still coming up at boot and if `bind` hits a
+/// transient `AddrNotAvailable` race when Tailscale rotates/withdraws an address during startup.
+///
+/// Permanent bind errors (such as `AddrInUse` or `PermissionDenied`) return immediately.
+pub fn start_tailscale_server_with_backoff<F, W, N>(
+    options: TailscaleBindOptions,
+    shared: &SharedRing,
+    stop: &Arc<AtomicBool>,
+    mut discover_local_addrs: F,
+    mut wait: W,
+    mut on_waiting: N,
+) -> Result<AgentServer, FleetError>
+where
+    F: FnMut() -> Result<Vec<LocalInterfaceAddr>, String>,
+    W: FnMut(Duration) -> bool,
+    N: FnMut(usize, Duration, Option<&str>),
+{
+    let mut delay = options.backoff.initial.max(Duration::from_millis(1));
+    let max_delay = options.backoff.max.max(delay);
+    let mut attempt = 0usize;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(FleetError::BindCancelled);
+        }
+        attempt += 1;
+
+        let retry_reason = match discover_local_addrs() {
+            Ok(addrs) => {
+                if let Some(ts_ip) = select_tailscale_bind_ip(&addrs) {
+                    let bind_addr = SocketAddr::new(ts_ip, options.port);
+                    match AgentServer::start(bind_addr, shared, Arc::clone(stop), options.server) {
+                        Ok(server) => return Ok(server),
+                        Err(FleetError::BindFailed { source, .. })
+                            if source.kind() == io::ErrorKind::AddrNotAvailable =>
+                        {
+                            Some(format!("Tailscale address {ts_ip} disappeared before bind"))
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                }
+            }
+            Err(err) => Some(err),
+        };
+
+        if let Some(max_attempts) = options.backoff.max_attempts
+            && attempt >= max_attempts
+        {
+            return Err(FleetError::BindCancelled);
+        }
+
+        on_waiting(attempt, delay, retry_reason.as_deref());
+
+        if !wait(delay) || stop.load(Ordering::SeqCst) {
+            return Err(FleetError::BindCancelled);
+        }
+
+        delay = delay.saturating_mul(2).min(max_delay);
+    }
+}
+
 fn run_accept_loop(
     listener: &TcpListener,
     bound_ip: IpAddr,
@@ -529,45 +613,36 @@ fn handle_connection(conn: QueuedConnection, shared: &SharedRing, config: Server
 
     let now = Instant::now();
     if now >= deadline {
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-        let _ = write_error_response(&mut stream, HttpReject::RequestTimeout);
+        let short_deadline = now + Duration::from_millis(50);
+        let _ = write_error_response(&mut stream, HttpReject::RequestTimeout, short_deadline);
         finish_connection(&mut stream);
         return;
     }
-
-    let remaining = deadline.saturating_duration_since(now);
-    let _ = stream.set_read_timeout(Some(remaining));
-    let _ = stream.set_write_timeout(Some(remaining));
 
     let raw = match read_request_headers(&mut stream, config.max_request_bytes, deadline) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return, // Client closed connection without sending bytes.
         Err(reject) => {
-            let write_budget = deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(50));
-            let _ = stream.set_write_timeout(Some(write_budget));
-            let _ = write_error_response(&mut stream, reject);
+            let err_deadline = deadline.max(Instant::now() + Duration::from_millis(50));
+            let _ = write_error_response(&mut stream, reject, err_deadline);
             finish_connection(&mut stream);
             return;
         }
     };
 
-    let write_budget = deadline.saturating_duration_since(Instant::now());
-    if write_budget.is_zero() {
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-        let _ = write_error_response(&mut stream, HttpReject::RequestTimeout);
+    if Instant::now() >= deadline {
+        let short_deadline = Instant::now() + Duration::from_millis(50);
+        let _ = write_error_response(&mut stream, HttpReject::RequestTimeout, short_deadline);
         finish_connection(&mut stream);
         return;
     }
-    let _ = stream.set_write_timeout(Some(write_budget));
 
     match parse_http_request(&raw) {
         Ok(req) => {
             let response = shared.build_response(req.since_ms);
             match serde_json::to_vec(&response) {
                 Ok(body) => {
-                    let _ = write_json_ok_response(&mut stream, &body);
+                    let _ = write_json_ok_response(&mut stream, &body, deadline);
                 }
                 Err(_) => {
                     let _ = write_raw_response(
@@ -575,12 +650,13 @@ fn handle_connection(conn: QueuedConnection, shared: &SharedRing, config: Server
                         "500 Internal Server Error",
                         None,
                         br#"{"error":"serialization failed"}"#,
+                        deadline,
                     );
                 }
             }
         }
         Err(reject) => {
-            let _ = write_error_response(&mut stream, reject);
+            let _ = write_error_response(&mut stream, reject, deadline);
         }
     }
     finish_connection(&mut stream);
@@ -650,14 +726,28 @@ fn read_request_headers(
     }
 }
 
-fn write_json_ok_response(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
-    write_raw_response(stream, "200 OK", None, body)
+fn write_json_ok_response(
+    stream: &mut TcpStream,
+    body: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    write_raw_response(stream, "200 OK", None, body, deadline)
 }
 
-fn write_error_response(stream: &mut TcpStream, reject: HttpReject) -> io::Result<()> {
+fn write_error_response(
+    stream: &mut TcpStream,
+    reject: HttpReject,
+    deadline: Instant,
+) -> io::Result<()> {
     let extra = matches!(reject, HttpReject::MethodNotAllowed).then_some("Allow: GET\r\n");
     let body = serde_json::json!({ "error": reject.message() }).to_string();
-    write_raw_response(stream, reject.status_line(), extra, body.as_bytes())
+    write_raw_response(
+        stream,
+        reject.status_line(),
+        extra,
+        body.as_bytes(),
+        deadline,
+    )
 }
 
 fn write_raw_response(
@@ -665,15 +755,44 @@ fn write_raw_response(
     status_line: &str,
     extra_header: Option<&str>,
     body: &[u8],
+    deadline: Instant,
 ) -> io::Result<()> {
     let extra = extra_header.unwrap_or("");
     let header = format!(
         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    let mut payload = Vec::with_capacity(header.len() + body.len());
+    payload.extend_from_slice(header.as_bytes());
+    payload.extend_from_slice(body);
+    write_all_until(stream, &payload, deadline)
+}
+
+/// Writes `buf` strictly within the absolute `deadline`, recomputing the socket write timeout
+/// before every partial `write` so a slow reader can never stretch a worker past the timeout cap.
+fn write_all_until(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "response write deadline exceeded",
+            ));
+        }
+        let _ = stream.set_write_timeout(Some(remaining));
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "socket closed during response write",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -918,5 +1037,58 @@ mod tests {
         );
 
         server.shutdown();
+    }
+
+    #[test]
+    fn start_tailscale_server_retries_transient_addr_not_available_until_cancelled() {
+        let shared = SharedRing::new(RingConfig::default(), AgentMetadata::current("0.2.0-test"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut attempts = 0usize;
+        let mut reasons: Vec<Option<String>> = Vec::new();
+
+        // Pick a valid Tailscale IP unlikely to be bound on the local host (100.127.255.254),
+        // triggering `AddrNotAvailable` on bind, and confirm backoff retries rather than failing
+        // permanently on attempt 1.
+        let cfg = BackoffConfig {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+            max_attempts: Some(3),
+        };
+        let res = start_tailscale_server_with_backoff(
+            TailscaleBindOptions {
+                port: 19_129,
+                server: ServerConfig::default(),
+                backoff: cfg,
+            },
+            &shared,
+            &stop,
+            || {
+                attempts += 1;
+                Ok(vec![LocalInterfaceAddr {
+                    interface_name: "tailscale0".to_owned(),
+                    description: String::new(),
+                    is_point_to_point: true,
+                    ip: "100.127.255.254".parse().expect("ts ip"),
+                }])
+            },
+            |_| true,
+            |_, _, reason| reasons.push(reason.map(ToOwned::to_owned)),
+        );
+
+        // Either all 3 retries ran and hit `BindCancelled`, or in the unlikely event the machine
+        // actually owns 100.127.255.254 the server bound cleanly.
+        match res {
+            Err(FleetError::BindCancelled) => {
+                assert_eq!(attempts, 3);
+                assert_eq!(reasons.len(), 2);
+                assert!(
+                    reasons
+                        .iter()
+                        .all(|r| r.as_deref().is_some_and(|s| s.contains("disappeared")))
+                );
+            }
+            Ok(srv) => srv.shutdown(),
+            Err(other) => panic!("unexpected permanent error on AddrNotAvailable retry: {other}"),
+        }
     }
 }
