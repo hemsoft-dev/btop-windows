@@ -111,13 +111,79 @@ fn btop_fleet_live_unix_json_diagnose_conforms_to_schema() {
     assert!(env.diagnostics.is_some());
 }
 
-struct ChildGuard(std::process::Child);
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("child still owned")
+    }
+
+    fn take(mut self) -> std::process::Child {
+        self.0.take().expect("child still owned")
+    }
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+fn wait_child_output_bounded(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut guard = ChildGuard::new(
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn bounded test command"),
+    );
+    let deadline = Instant::now() + timeout;
+    loop {
+        if guard
+            .as_mut()
+            .try_wait()
+            .expect("poll child status")
+            .is_some()
+        {
+            return guard
+                .take()
+                .wait_with_output()
+                .expect("collect bounded child output");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child process did not exit within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn read_line_bounded(stderr: std::process::ChildStderr, timeout: std::time::Duration) -> String {
+    use std::io::{BufRead as _, BufReader};
+    use std::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let res = reader.read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(timeout)
+        .unwrap_or_else(|_| panic!("agent did not emit readiness line within {timeout:?}"))
+        .expect("read agent ready line")
 }
 
 fn send_agent_http(addr: &str, request: &str) -> String {
@@ -138,17 +204,16 @@ fn send_agent_http(addr: &str, request: &str) -> String {
 
 #[test]
 fn btop_fleet_agent_rejects_wildcard_bind_and_serves_samples_over_loopback() {
-    use std::io::{BufRead as _, BufReader};
     use std::process::Stdio;
     use std::time::Duration;
 
     use btop_model::{DataState, FLEET_SCHEMA_VERSION, FleetSamplesResponse};
 
-    // 1. Wildcard 0.0.0.0 bind must be rejected immediately with exit code 2.
-    let bad = Command::new(fleet_bin())
-        .args(["agent", "--bind", "0.0.0.0:9127"])
-        .output()
-        .expect("run btop-fleet agent --bind 0.0.0.0:9127");
+    // 1. Wildcard 0.0.0.0 bind must be rejected promptly with exit code 2 (bounded wait so a
+    // regression can never stall the CI runner).
+    let mut bad_cmd = Command::new(fleet_bin());
+    bad_cmd.args(["agent", "--bind", "0.0.0.0:9127"]);
+    let bad = wait_child_output_bounded(bad_cmd, Duration::from_secs(5));
     assert_eq!(bad.status.code(), Some(2));
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(
@@ -158,7 +223,7 @@ fn btop_fleet_agent_rejects_wildcard_bind_and_serves_samples_over_loopback() {
 
     // 2. Start live agent bound to 127.0.0.1:0 with 1s interval inside an RAII guard so any
     // panic always terminates and reaps the child process.
-    let mut guard = ChildGuard(
+    let mut guard = ChildGuard::new(
         Command::new(fleet_bin())
             .args([
                 "agent",
@@ -175,12 +240,8 @@ fn btop_fleet_agent_rejects_wildcard_bind_and_serves_samples_over_loopback() {
             .expect("spawn btop-fleet agent"),
     );
 
-    let stderr = guard.0.stderr.take().expect("agent stderr");
-    let mut reader = BufReader::new(stderr);
-    let mut ready_line = String::new();
-    reader
-        .read_line(&mut ready_line)
-        .expect("read agent ready line");
+    let stderr = guard.as_mut().stderr.take().expect("agent stderr");
+    let ready_line = read_line_bounded(stderr, Duration::from_secs(5));
     let addr_part = ready_line
         .split("http://")
         .nth(1)

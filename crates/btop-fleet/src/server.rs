@@ -228,10 +228,52 @@ pub fn parse_http_request(raw: &[u8]) -> Result<ParsedRequest, HttpReject> {
         return Err(HttpReject::HttpVersionNotSupported);
     }
 
-    let mut has_host = false;
+    let headers = parse_http_headers(lines)?;
+
+    if version == "HTTP/1.1" && !headers.has_host {
+        return Err(HttpReject::BadRequest(
+            "missing required Host header for HTTP/1.1",
+        ));
+    }
+
+    if method != "GET" {
+        return Err(HttpReject::MethodNotAllowed);
+    }
+
+    if headers.has_transfer_encoding {
+        return Err(HttpReject::BadRequest(
+            "request bodies and Transfer-Encoding are not accepted",
+        ));
+    }
+    if headers.content_length > 0 {
+        return Err(HttpReject::BadRequest("GET request must not carry a body"));
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+
+    if path != "/v1/samples" {
+        return Err(HttpReject::NotFound);
+    }
+
+    let since_ms = parse_since_ms_query(query)?;
+    Ok(ParsedRequest { since_ms })
+}
+
+#[derive(Debug, Default)]
+struct ParsedHeaders {
+    has_host: bool,
+    has_transfer_encoding: bool,
+    content_length: u64,
+}
+
+fn parse_http_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<ParsedHeaders, HttpReject> {
+    let mut out = ParsedHeaders::default();
     let mut seen_content_length = false;
-    let mut has_transfer_encoding = false;
-    let mut content_length = 0u64;
 
     for line in lines {
         if line.is_empty() {
@@ -254,54 +296,28 @@ pub fn parse_http_request(raw: &[u8]) -> Result<ParsedRequest, HttpReject> {
         }
 
         if name.eq_ignore_ascii_case("host") {
+            if out.has_host {
+                return Err(HttpReject::BadRequest("duplicate Host header"));
+            }
             if value.trim().is_empty() {
                 return Err(HttpReject::BadRequest("empty Host header"));
             }
-            has_host = true;
+            out.has_host = true;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            has_transfer_encoding = true;
+            out.has_transfer_encoding = true;
         } else if name.eq_ignore_ascii_case("content-length") {
             if seen_content_length {
                 return Err(HttpReject::BadRequest("duplicate Content-Length header"));
             }
             seen_content_length = true;
-            content_length = value
+            out.content_length = value
                 .trim()
                 .parse()
                 .map_err(|_| HttpReject::BadRequest("invalid Content-Length"))?;
         }
     }
 
-    if version == "HTTP/1.1" && !has_host {
-        return Err(HttpReject::BadRequest(
-            "missing required Host header for HTTP/1.1",
-        ));
-    }
-
-    if method != "GET" {
-        return Err(HttpReject::MethodNotAllowed);
-    }
-
-    if has_transfer_encoding {
-        return Err(HttpReject::BadRequest(
-            "request bodies and Transfer-Encoding are not accepted",
-        ));
-    }
-    if content_length > 0 {
-        return Err(HttpReject::BadRequest("GET request must not carry a body"));
-    }
-
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (target, None),
-    };
-
-    if path != "/v1/samples" {
-        return Err(HttpReject::NotFound);
-    }
-
-    let since_ms = parse_since_ms_query(query)?;
-    Ok(ParsedRequest { since_ms })
+    Ok(out)
 }
 
 fn parse_since_ms_query(query: Option<&str>) -> Result<u64, HttpReject> {
@@ -867,6 +883,10 @@ mod tests {
         assert!(matches!(
             parse_http_request(b"GET /v1/samples HTTP/1.1\r\n\r\n"),
             Err(HttpReject::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_http_request(b"GET /v1/samples HTTP/1.1\r\nHost: mini\r\nHost: other\r\n\r\n"),
+            Err(HttpReject::BadRequest("duplicate Host header"))
         ));
         assert!(matches!(
             parse_http_request(

@@ -169,6 +169,24 @@ pub fn should_include_unix_disk(
     true
 }
 
+/// Extracts the macOS BSD whole-disk index from a device path (e.g. `"/dev/disk4s2"` -> `Some(4)`)
+/// so multiple non-APFS partitions sharing one physical `IOBlockStorageDriver` are not
+/// double-counted when aggregating disk I/O throughput.
+pub fn bsd_whole_disk_index(device_name: &str) -> Option<u32> {
+    let trimmed = device_name.strip_prefix("/dev/").unwrap_or(device_name);
+    let rest = trimmed.strip_prefix("disk")?;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let after_digits = &rest[digits_len..];
+    if after_digits.is_empty() || after_digits.starts_with('s') {
+        rest[..digits_len].parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
 /// Extracts the macOS APFS container prefix (e.g. `"/dev/disk3s1s1"` -> `Some("disk3")`) so
 /// sibling volumes sharing one APFS container (`/` and `/System/Volumes/Data`) are deduplicated
 /// rather than double-counting container capacity.
@@ -256,9 +274,9 @@ pub fn deduplicate_unix_disks(raw: Vec<RawUnixDisk>) -> Vec<DiskSnapshot> {
             let used = disk.total_bytes.saturating_sub(free);
             DiskSnapshot {
                 mount: disk.mount_point,
+                physical_drive: bsd_whole_disk_index(&disk.device_name),
                 label: disk.device_name,
                 fs_type: disk.fs_type,
-                physical_drive: None,
                 total_bytes: disk.total_bytes,
                 used_bytes: used,
                 free_bytes: free,
@@ -491,33 +509,60 @@ pub fn unescape_proc_mount_field(raw: &str) -> String {
     out
 }
 
-/// Parses Linux `/proc/mounts` lines into `(device_name, mount_point, fs_type)` tuples so
-/// excluded remote mounts can be filtered *before* issuing any blocking `statvfs(2)` call.
-pub fn parse_linux_proc_mounts(contents: &str) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    for line in contents.lines() {
+/// Parses raw Linux `/proc/mounts` bytes into effective `(device_name, mount_point, fs_type)`
+/// rows, keeping only the top-most (last) mount at each `mount_point` so an overmounted remote
+/// filesystem (such as `fuse.sshfs` or `nfs4` mounted over a local path) shadows the hidden
+/// lower mount before `statvfs(2)` is called. Non-UTF-8 lines are skipped individually instead
+/// of discarding all readable mounts.
+pub fn parse_linux_proc_mounts_bytes(raw: &[u8]) -> Vec<(String, String, String)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_mount: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
         let mut fields = line.split_whitespace();
         let (Some(dev), Some(mount), Some(fs_type)) = (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        out.push((
-            unescape_proc_mount_field(dev),
-            unescape_proc_mount_field(mount),
-            unescape_proc_mount_field(fs_type),
-        ));
+        let mount_decoded = unescape_proc_mount_field(mount);
+        if !by_mount.contains_key(&mount_decoded) {
+            order.push(mount_decoded.clone());
+        }
+        by_mount.insert(
+            mount_decoded,
+            (
+                unescape_proc_mount_field(dev),
+                unescape_proc_mount_field(fs_type),
+            ),
+        );
     }
-    out
+
+    order
+        .into_iter()
+        .filter_map(|mount| {
+            by_mount
+                .remove(&mount)
+                .map(|(dev, fs_type)| (dev, mount, fs_type))
+        })
+        .collect()
 }
 
-/// Sums cumulative `(read_bytes, write_bytes)` from Linux `/proc/diskstats` across the specified
-/// whole physical block devices (512-byte kernel sectors, zero partition double-counting).
-pub fn parse_linux_diskstats_totals<S: std::hash::BuildHasher>(
+/// Parses Linux `/proc/mounts` text into effective top-most `(device_name, mount_point, fs_type)`
+/// tuples.
+pub fn parse_linux_proc_mounts(contents: &str) -> Vec<(String, String, String)> {
+    parse_linux_proc_mounts_bytes(contents.as_bytes())
+}
+
+/// Parses cumulative per-device `(read_bytes, write_bytes)` counters from Linux `/proc/diskstats`
+/// for the specified whole physical block devices (512-byte kernel sectors).
+pub fn parse_linux_diskstats_map<S: std::hash::BuildHasher>(
     contents: &str,
     physical_devices: &std::collections::HashSet<String, S>,
-) -> (u64, u64) {
-    let mut read_bytes = 0u64;
-    let mut write_bytes = 0u64;
+) -> BTreeMap<String, (u64, u64)> {
+    let mut out = BTreeMap::new();
     for line in contents.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 10 {
@@ -529,10 +574,48 @@ pub fn parse_linux_diskstats_totals<S: std::hash::BuildHasher>(
         }
         let sectors_read = fields[5].parse::<u64>().unwrap_or(0);
         let sectors_written = fields[9].parse::<u64>().unwrap_or(0);
-        read_bytes = read_bytes.saturating_add(sectors_read.saturating_mul(512));
-        write_bytes = write_bytes.saturating_add(sectors_written.saturating_mul(512));
+        out.insert(
+            dev_name.to_owned(),
+            (
+                sectors_read.saturating_mul(512),
+                sectors_written.saturating_mul(512),
+            ),
+        );
     }
-    (read_bytes, write_bytes)
+    out
+}
+
+/// Computes aggregate `(read_bytes_per_sec, write_bytes_per_sec)` by differencing each physical
+/// block device individually between `prev` and `curr` so hotplugged or removed devices never
+/// inject cumulative counter history or zero out sibling device traffic.
+pub fn compute_linux_diskstats_rates(
+    prev: &BTreeMap<String, (u64, u64)>,
+    curr: &BTreeMap<String, (u64, u64)>,
+    elapsed_ms: u64,
+) -> Option<(u64, u64)> {
+    if elapsed_ms == 0 {
+        return None;
+    }
+    let mut any_pair = false;
+    let mut total_read_bps = 0u64;
+    let mut total_write_bps = 0u64;
+
+    for (dev, &(curr_r, curr_w)) in curr {
+        let Some(&(prev_r, prev_w)) = prev.get(dev) else {
+            continue;
+        };
+        any_pair = true;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let read_rate =
+            crate::math::clamped_rate_per_sec(prev_r, curr_r, elapsed_ms).round() as u64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let write_rate =
+            crate::math::clamped_rate_per_sec(prev_w, curr_w, elapsed_ms).round() as u64;
+        total_read_bps = total_read_bps.saturating_add(read_rate);
+        total_write_bps = total_write_bps.saturating_add(write_rate);
+    }
+
+    any_pair.then_some((total_read_bps, total_write_bps))
 }
 
 #[cfg(unix)]
@@ -559,8 +642,8 @@ mod live {
     };
     #[cfg(target_os = "linux")]
     use super::{
-        parse_linux_diskstats_totals, parse_linux_meminfo_commit, parse_linux_proc_mounts,
-        parse_linux_procs_running, should_include_unix_disk,
+        compute_linux_diskstats_rates, parse_linux_diskstats_map, parse_linux_meminfo_commit,
+        parse_linux_proc_mounts_bytes, parse_linux_procs_running, should_include_unix_disk,
     };
     #[cfg(target_os = "linux")]
     use crate::cpu::RunQueueEwma;
@@ -750,26 +833,28 @@ mod live {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_linux_diskstats_io() -> Option<(u64, u64)> {
+    fn read_linux_diskstats_io() -> Option<std::collections::BTreeMap<String, (u64, u64)>> {
         let devices = list_linux_physical_block_devices();
         if devices.is_empty() {
             return None;
         }
         let contents = std::fs::read_to_string("/proc/diskstats").ok()?;
-        Some(parse_linux_diskstats_totals(&contents, &devices))
+        let map = parse_linux_diskstats_map(&contents, &devices);
+        (!map.is_empty()).then_some(map)
     }
 
-    /// Samples local Linux mounts by reading `/proc/mounts` and applying `should_include_unix_disk`
-    /// *before* calling `statvfs(2)` so hung remote mounts (`fuse.sshfs`, `nfs`, `cifs`, etc.) are
-    /// never probed and cannot stall the Agent.
+    /// Samples local Linux mounts by reading raw `/proc/mounts` bytes, resolving top-most
+    /// overmounts, and applying `should_include_unix_disk` *before* calling `statvfs(2)` so hung
+    /// remote mounts (`fuse.sshfs`, `nfs`, `cifs`, etc.) are never probed and cannot stall the
+    /// Agent.
     #[cfg(target_os = "linux")]
     fn sample_linux_agent_disks(
-        prev_io_totals: &mut Option<(u64, u64)>,
+        prev_io_by_dev: &mut Option<std::collections::BTreeMap<String, (u64, u64)>>,
         elapsed_ms: u64,
     ) -> (DataState<f32>, DataState<btop_model::DiskIoRate>) {
-        let mounts_text = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let mounts_bytes = std::fs::read("/proc/mounts").unwrap_or_default();
         let mut raw = Vec::new();
-        for (device_name, mount_point, fs_type) in parse_linux_proc_mounts(&mounts_text) {
+        for (device_name, mount_point, fs_type) in parse_linux_proc_mounts_bytes(&mounts_bytes) {
             // Pre-filter with sentinel nonzero size before touching the filesystem with `statvfs`.
             if !should_include_unix_disk(&mount_point, &fs_type, &device_name, 1) {
                 continue;
@@ -793,27 +878,32 @@ mod live {
         let (disk_max_used_pct, _) = crate::agent::summarize_disks_for_node_sample(&disks, true);
 
         let disk_io = match read_linux_diskstats_io() {
-            Some((curr_r, curr_w)) => {
-                let prev = *prev_io_totals;
-                *prev_io_totals = Some((curr_r, curr_w));
+            Some(curr_map) => {
+                let prev = prev_io_by_dev.replace(curr_map);
                 if elapsed_ms == 0 {
                     DataState::WarmingUp
-                } else {
-                    match disk_io_rate_bytes_per_sec(prev, curr_r, curr_w, elapsed_ms) {
-                        (Some(read_bytes_per_sec), Some(write_bytes_per_sec)) => {
+                } else if let (Some(prev_map), Some(curr_ref)) =
+                    (prev.as_ref(), prev_io_by_dev.as_ref())
+                {
+                    match compute_linux_diskstats_rates(prev_map, curr_ref, elapsed_ms) {
+                        Some((read_bytes_per_sec, write_bytes_per_sec)) => {
                             DataState::Available(btop_model::DiskIoRate {
                                 read_bytes_per_sec,
                                 write_bytes_per_sec,
                             })
                         }
-                        _ if prev.is_none() => DataState::WarmingUp,
-                        _ => DataState::Unavailable(
-                            crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned(),
-                        ),
+                        None => DataState::WarmingUp,
                     }
+                } else {
+                    DataState::WarmingUp
                 }
             }
-            None => DataState::Unavailable(crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned()),
+            None => {
+                // Drop stale per-device baselines on read failure so recovery never divides
+                // multi-interval cumulative I/O by a single interval.
+                *prev_io_by_dev = None;
+                DataState::Unavailable(crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned())
+            }
         };
 
         (disk_max_used_pct, disk_io)
@@ -834,7 +924,7 @@ mod live {
         #[cfg(not(target_os = "linux"))]
         prev_disk_totals: HashMap<String, (u64, u64)>,
         #[cfg(target_os = "linux")]
-        prev_disk_io_totals: Option<(u64, u64)>,
+        prev_disk_io_totals: Option<std::collections::BTreeMap<String, (u64, u64)>>,
     }
 
     impl UnixAgentCollector {
@@ -1401,13 +1491,21 @@ mod tests {
 
     #[test]
     fn parses_linux_proc_mounts_and_diskstats_totals() {
-        let mounts = parse_linux_proc_mounts(
-            "/dev/nvme0n1p2 / ext4 rw 0 0\n\
+        // Non-UTF-8 mount line is skipped individually while valid mounts remain readable, and an
+        // overmounted remote `fuse.sshfs` at `/mnt/data` shadows the underlying local `/mnt/data`.
+        let mut raw_mounts = b"/dev/nvme0n1p2 / ext4 rw 0 0\n\
              /dev/sdb1 /mnt/My\\040Drive ext4 rw 0 0\n\
-             franz@nas:/srv /mnt/remote fuse.sshfs rw 0 0\n",
-        );
+             /dev/sdc1 /mnt/data ext4 rw 0 0\n\
+             franz@nas:/srv /mnt/data fuse.sshfs rw 0 0\n"
+            .to_vec();
+        raw_mounts.extend_from_slice(b"/dev/sdd1 /mnt/bad\xffpath ext4 rw 0 0\n");
+
+        let mounts = parse_linux_proc_mounts_bytes(&raw_mounts);
         assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[0].1, "/");
         assert_eq!(mounts[1].1, "/mnt/My Drive");
+        assert_eq!(mounts[2].1, "/mnt/data");
+        assert_eq!(mounts[2].2, "fuse.sshfs");
         assert!(!should_include_unix_disk(
             &mounts[2].1,
             &mounts[2].2,
@@ -1415,16 +1513,61 @@ mod tests {
             1
         ));
 
+        // Per-device diskstats differencing ignores newly hotplugged devices and preserves sibling
+        // traffic when another device disappears.
         let mut phys = std::collections::HashSet::new();
         phys.insert("nvme0n1".to_owned());
-        let (r_bytes, w_bytes) = parse_linux_diskstats_totals(
+        phys.insert("sda".to_owned());
+        phys.insert("sdb".to_owned());
+
+        let prev = parse_linux_diskstats_map(
             " 259 0 nvme0n1 10 0 200 1 20 0 400 2 0 1 1\n\
-              259 1 nvme0n1p1 10 0 200 1 20 0 400 2 0 1 1\n\
-               7 0 loop0 5 0 100 0 0 0 0 0 0 0 0\n",
+              8 0 sda 10 0 500 1 20 0 500 2 0 1 1\n",
             &phys,
         );
-        assert_eq!(r_bytes, 200 * 512);
-        assert_eq!(w_bytes, 400 * 512);
+        // `sda` disappears, `sdb` appears with large historical counters, `nvme0n1` adds +100R/+200W
+        let curr = parse_linux_diskstats_map(
+            " 259 0 nvme0n1 12 0 300 1 22 0 600 2 0 1 1\n\
+              8 16 sdb 999 0 999999 1 999 0 999999 2 0 1 1\n",
+            &phys,
+        );
+        let rates = compute_linux_diskstats_rates(&prev, &curr, 1_000).expect("nvme0n1 delta");
+        assert_eq!(rates, (100 * 512, 200 * 512));
+
+        // macOS non-APFS sibling partitions on `/dev/disk4` share `physical_drive: Some(4)` so
+        // `summarize_disks_for_node_sample` deduplicates their shared IOBlockStorageDriver rates.
+        let mac_partitions = deduplicate_unix_disks(vec![
+            RawUnixDisk {
+                device_name: "/dev/disk4s1".to_owned(),
+                mount_point: "/Volumes/PartA".to_owned(),
+                fs_type: "exfat".to_owned(),
+                total_bytes: 1_000,
+                available_bytes: 500,
+                read_bytes_per_sec: Some(1_000),
+                write_bytes_per_sec: Some(2_000),
+            },
+            RawUnixDisk {
+                device_name: "/dev/disk4s2".to_owned(),
+                mount_point: "/Volumes/PartB".to_owned(),
+                fs_type: "exfat".to_owned(),
+                total_bytes: 1_000,
+                available_bytes: 200,
+                read_bytes_per_sec: Some(1_000),
+                write_bytes_per_sec: Some(2_000),
+            },
+        ]);
+        assert_eq!(mac_partitions.len(), 2);
+        assert_eq!(mac_partitions[0].physical_drive, Some(4));
+        assert_eq!(mac_partitions[1].physical_drive, Some(4));
+        let (fullness, io) = crate::agent::summarize_disks_for_node_sample(&mac_partitions, true);
+        assert_eq!(fullness, btop_model::DataState::Available(80.0));
+        assert_eq!(
+            io,
+            btop_model::DataState::Available(btop_model::DiskIoRate {
+                read_bytes_per_sec: 1_000,
+                write_bytes_per_sec: 2_000,
+            })
+        );
     }
 
     #[test]

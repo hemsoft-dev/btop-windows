@@ -673,6 +673,8 @@ fn run_agent(bin_name: &str, args: &AgentArgs) -> ExitCode {
         Err(code) => return code,
     };
 
+    let mut prev_start_mono = Instant::now();
+    let mut prev_start_ts_ms = shared.now_ms();
     let mut collector = match LiveNodeCollector::new() {
         Ok(c) => c,
         Err(err) => {
@@ -682,8 +684,6 @@ fn run_agent(bin_name: &str, args: &AgentArgs) -> ExitCode {
         }
     };
 
-    let mut prev_start_mono = Instant::now();
-    let mut prev_start_ts_ms = shared.now_ms();
     let warmup = Duration::from_millis(250).min(Duration::from_millis(ring_cfg.interval_ms()));
     if waiter(warmup) {
         collect_and_record_agent_sample(
