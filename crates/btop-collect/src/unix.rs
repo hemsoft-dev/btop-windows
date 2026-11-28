@@ -877,33 +877,30 @@ mod live {
         let disks = deduplicate_unix_disks(raw);
         let (disk_max_used_pct, _) = crate::agent::summarize_disks_for_node_sample(&disks, true);
 
-        let disk_io = match read_linux_diskstats_io() {
-            Some(curr_map) => {
-                let prev = prev_io_by_dev.replace(curr_map);
-                if elapsed_ms == 0 {
-                    DataState::WarmingUp
-                } else if let (Some(prev_map), Some(curr_ref)) =
-                    (prev.as_ref(), prev_io_by_dev.as_ref())
-                {
-                    match compute_linux_diskstats_rates(prev_map, curr_ref, elapsed_ms) {
-                        Some((read_bytes_per_sec, write_bytes_per_sec)) => {
-                            DataState::Available(btop_model::DiskIoRate {
-                                read_bytes_per_sec,
-                                write_bytes_per_sec,
-                            })
-                        }
-                        None => DataState::WarmingUp,
+        let disk_io = if let Some(curr_map) = read_linux_diskstats_io() {
+            let prev = prev_io_by_dev.replace(curr_map);
+            if elapsed_ms == 0 {
+                DataState::WarmingUp
+            } else if let (Some(prev_map), Some(curr_ref)) =
+                (prev.as_ref(), prev_io_by_dev.as_ref())
+            {
+                match compute_linux_diskstats_rates(prev_map, curr_ref, elapsed_ms) {
+                    Some((read_bytes_per_sec, write_bytes_per_sec)) => {
+                        DataState::Available(btop_model::DiskIoRate {
+                            read_bytes_per_sec,
+                            write_bytes_per_sec,
+                        })
                     }
-                } else {
-                    DataState::WarmingUp
+                    None => DataState::WarmingUp,
                 }
+            } else {
+                DataState::WarmingUp
             }
-            None => {
-                // Drop stale per-device baselines on read failure so recovery never divides
-                // multi-interval cumulative I/O by a single interval.
-                *prev_io_by_dev = None;
-                DataState::Unavailable(crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned())
-            }
+        } else {
+            // Drop stale per-device baselines on read failure so recovery never divides
+            // multi-interval cumulative I/O by a single interval.
+            *prev_io_by_dev = None;
+            DataState::Unavailable(crate::agent::DISK_IO_UNAVAILABLE_REASON.to_owned())
         };
 
         (disk_max_used_pct, disk_io)
