@@ -1010,7 +1010,7 @@ mod tests {
         let shared = SharedRing::new(RingConfig::default(), AgentMetadata::current("0.2.0-test"));
         let stop = Arc::new(AtomicBool::new(false));
         let cfg = ServerConfig {
-            io_timeout: Duration::from_millis(200),
+            io_timeout: Duration::from_millis(600),
             worker_count: 1,
             max_queued_connections: 4,
             ..ServerConfig::default()
@@ -1020,21 +1020,20 @@ mod tests {
                 .expect("start single-worker server");
         let addr = server.local_addr();
 
-        let started = Instant::now();
-        // First client stalls the sole worker for the full 200ms budget.
+        // First client stalls the sole worker for the full 600ms budget.
         let mut staller = TcpStream::connect(addr).expect("connect staller");
         staller
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("staller timeout");
         staller
             .write_all(b"GET /v1/samples HTTP/1.1\r\nHost: localhost\r\n")
             .expect("write partial");
 
-        // Second client connects immediately behind it; its accept-time 200ms deadline ticks
-        // while waiting in the queue instead of starting a fresh 200ms budget after dequeue.
+        // Second client connects right behind it so the accept loop enqueues it well before
+        // `staller`'s 600ms budget expires; its accept-time deadline ticks while waiting.
         let mut queued = TcpStream::connect(addr).expect("connect queued");
         queued
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("queued timeout");
         queued
             .write_all(b"GET /v1/samples HTTP/1.1\r\nHost: localhost\r\n")
@@ -1044,16 +1043,18 @@ mod tests {
         staller.read_to_string(&mut stall_resp).expect("read stall");
         assert!(stall_resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
 
+        let after_stall_start = Instant::now();
         let mut queued_resp = String::new();
         queued
             .read_to_string(&mut queued_resp)
             .expect("read queued");
-        let total_elapsed = started.elapsed();
+        let after_stall_elapsed = after_stall_start.elapsed();
         assert!(queued_resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
-        // Without accept-time deadlines, queued would wait ~200ms in queue + 200ms in worker (~400ms).
+        // Without accept-time deadlines, `queued` would get a fresh 600ms worker budget after
+        // `staller` finishes. With accept-time deadlines, it expires almost immediately after.
         assert!(
-            total_elapsed < Duration::from_millis(340),
-            "expected queue wait to count against 200ms deadline, took {total_elapsed:?}"
+            after_stall_elapsed < Duration::from_millis(350),
+            "expected queue wait to count against 600ms deadline, waited {after_stall_elapsed:?} after staller"
         );
 
         server.shutdown();
