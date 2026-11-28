@@ -285,6 +285,7 @@ mod unix_disk {
 
     /// Queries `(total_bytes, available_bytes)` for one already-filtered local Unix mount path
     /// via POSIX `statvfs(2)`.
+    #[allow(clippy::useless_conversion)]
     pub fn unix_statvfs_bytes(mount_path: &Path) -> Option<(u64, u64)> {
         let c_path = CString::new(mount_path.as_os_str().as_bytes()).ok()?;
         // SAFETY: `libc::statvfs` is a plain C struct populated by `libc::statvfs`.
