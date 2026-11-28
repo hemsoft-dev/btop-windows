@@ -560,7 +560,7 @@ mod live {
     #[cfg(target_os = "linux")]
     use super::{
         parse_linux_diskstats_totals, parse_linux_meminfo_commit, parse_linux_proc_mounts,
-        parse_linux_procs_running,
+        parse_linux_procs_running, should_include_unix_disk,
     };
     #[cfg(target_os = "linux")]
     use crate::cpu::RunQueueEwma;
