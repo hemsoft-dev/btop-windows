@@ -24,7 +24,26 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// roughly 1.4 MiB serialized) with headroom while bounding client memory strictly.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum UTF-8 byte length retained for Agent metadata strings (`agent_version`, `os`, `arch`).
+pub const MAX_AGENT_META_STRING_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length retained for any remote `DataState::Unavailable` reason string.
+pub const MAX_UNAVAILABLE_REASON_BYTES: usize = 128;
+
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(100);
+
+/// Single-flight DNS lookup slot held per polling worker so a stalled resolver never accumulates
+/// overlapping background DNS threads across retries.
+#[derive(Debug, Default)]
+pub(crate) struct PendingDns {
+    in_flight: Option<mpsc::Receiver<io::Result<Vec<SocketAddr>>>>,
+}
+
+impl PendingDns {
+    pub(crate) const fn new() -> Self {
+        Self { in_flight: None }
+    }
+}
 
 /// Errors returned while polling a Fleet Agent over HTTP/1.1.
 #[derive(Debug, Error)]
@@ -56,22 +75,13 @@ impl PollError {
     }
 }
 
-/// Minimal header probe decoded before full v1 [`FleetSamplesResponse`] parsing so a newer major
-/// `schema_version` with incompatible sample field types still surfaces as an incompatible agent.
+/// Minimal version-only probe decoded before full v1 [`FleetSamplesResponse`] parsing so a newer
+/// major `schema_version` with breaking metadata or sample field types still surfaces as an
+/// incompatible agent.
 #[derive(Debug, Deserialize)]
-struct FleetResponseHeader {
+struct SchemaVersionProbe {
     #[serde(default)]
     schema_version: Option<u32>,
-    #[serde(default)]
-    agent_version: String,
-    #[serde(default)]
-    os: String,
-    #[serde(default)]
-    arch: String,
-    #[serde(default)]
-    interval_ms: u64,
-    #[serde(default)]
-    now_ms: u64,
 }
 
 /// Polls `http://{host}:{port}/v1/samples?since_ms={since_ms}` synchronously within `timeout`.
@@ -81,16 +91,19 @@ pub fn poll_agent_samples(
     since_ms: u64,
     timeout: Duration,
 ) -> Result<FleetSamplesResponse, PollError> {
-    poll_agent_samples_cancellable(host, port, since_ms, timeout, None)
+    let mut pending_dns = PendingDns::new();
+    poll_agent_samples_cancellable(host, port, since_ms, timeout, None, &mut pending_dns)
 }
 
-/// Polls a Fleet Agent within `timeout`, aborting promptly if `stop` becomes `true`.
+/// Polls a Fleet Agent within `timeout`, aborting promptly if `stop` becomes `true` and reusing
+/// any still-blocked DNS lookup in `pending_dns` instead of spawning duplicate resolver threads.
 pub(crate) fn poll_agent_samples_cancellable(
     host: &str,
     port: u16,
     since_ms: u64,
     timeout: Duration,
     stop: Option<&AtomicBool>,
+    pending_dns: &mut PendingDns,
 ) -> Result<FleetSamplesResponse, PollError> {
     let effective_timeout = if timeout.is_zero() {
         Duration::from_millis(1)
@@ -99,7 +112,7 @@ pub(crate) fn poll_agent_samples_cancellable(
     };
     let deadline = Instant::now() + effective_timeout;
 
-    let addrs = resolve_target_addrs_within_deadline(host, port, deadline, stop)?;
+    let addrs = resolve_target_addrs_within_deadline(host, port, deadline, stop, pending_dns)?;
     let mut stream = connect_within_deadline(&addrs, deadline, stop)?;
     let _ = stream.set_nodelay(true);
 
@@ -129,32 +142,101 @@ pub(crate) fn poll_agent_samples_cancellable(
 
 /// Decodes and validates a `GET /v1/samples` JSON body.
 ///
-/// Probes `schema_version` first so a future major version with breaking `samples` types still
-/// returns an incompatible [`FleetSamplesResponse`] instead of failing with a JSON parse error.
-/// For compatible v1 payloads, verifies all floating-point percentages are finite so downstream
-/// headless JSON serialization can never emit `null` for `Inf`/`NaN`.
+/// Probes `schema_version` first without requiring v1 metadata or sample field types so any future
+/// major version still returns an incompatible [`FleetSamplesResponse`] instead of failing with a
+/// JSON parse error. For compatible v1 payloads, verifies all floating-point percentages are finite
+/// and caps remote string lengths to bound client memory.
 pub fn decode_fleet_samples_response(body: &[u8]) -> Result<FleetSamplesResponse, PollError> {
-    if let Ok(header) = serde_json::from_slice::<FleetResponseHeader>(body)
-        && let Some(ver) = header.schema_version
+    if let Ok(probe) = serde_json::from_slice::<SchemaVersionProbe>(body)
+        && let Some(ver) = probe.schema_version
         && !is_compatible_fleet_schema(ver)
     {
+        let (agent_version, os, arch, interval_ms, now_ms) = extract_best_effort_v2_metadata(body);
         return Ok(FleetSamplesResponse {
             schema_version: ver,
-            agent_version: header.agent_version,
-            os: header.os,
-            arch: header.arch,
-            interval_ms: header.interval_ms,
-            now_ms: header.now_ms,
+            agent_version,
+            os,
+            arch,
+            interval_ms,
+            now_ms,
             samples: Vec::new(),
         });
     }
 
-    let resp: FleetSamplesResponse =
+    let mut resp: FleetSamplesResponse =
         serde_json::from_slice(body).map_err(|err| PollError::Json(err.to_string()))?;
     for sample in &resp.samples {
         validate_node_sample_finiteness(sample)?;
     }
+    cap_fleet_response_strings(&mut resp);
     Ok(resp)
+}
+
+fn extract_best_effort_v2_metadata(body: &[u8]) -> (String, String, String, u64, u64) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return (String::new(), String::new(), String::new(), 0, 0);
+    };
+    let get_str = |key: &str| {
+        map.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(|s| truncate_utf8_bytes(s, MAX_AGENT_META_STRING_BYTES))
+            .unwrap_or_default()
+    };
+    let get_u64 = |key: &str| {
+        map.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    (
+        get_str("agent_version"),
+        get_str("os"),
+        get_str("arch"),
+        get_u64("interval_ms"),
+        get_u64("now_ms"),
+    )
+}
+
+/// Bounds all remote string fields inside a [`FleetSamplesResponse`] to prevent memory amplification.
+pub(crate) fn cap_fleet_response_strings(resp: &mut FleetSamplesResponse) {
+    cap_string_in_place(&mut resp.agent_version, MAX_AGENT_META_STRING_BYTES);
+    cap_string_in_place(&mut resp.os, MAX_AGENT_META_STRING_BYTES);
+    cap_string_in_place(&mut resp.arch, MAX_AGENT_META_STRING_BYTES);
+    for sample in &mut resp.samples {
+        cap_node_sample_strings(sample);
+    }
+}
+
+/// Bounds any remote `DataState::Unavailable` reason strings inside one [`NodeSample`].
+pub(crate) fn cap_node_sample_strings(sample: &mut NodeSample) {
+    cap_data_state_reason(&mut sample.cpu_busy_pct);
+    cap_data_state_reason(&mut sample.disk_max_used_pct);
+    cap_data_state_reason(&mut sample.disk_io);
+    cap_data_state_reason(&mut sample.net_io);
+}
+
+fn cap_data_state_reason<T>(state: &mut DataState<T>) {
+    if let DataState::Unavailable(reason) = state {
+        cap_string_in_place(reason, MAX_UNAVAILABLE_REASON_BYTES);
+    }
+}
+
+pub(crate) fn cap_string_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.shrink_to_fit();
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    let mut out = raw.to_owned();
+    cap_string_in_place(&mut out, max_bytes);
+    out
 }
 
 fn validate_node_sample_finiteness(sample: &NodeSample) -> Result<(), PollError> {
@@ -187,6 +269,7 @@ fn resolve_target_addrs_within_deadline(
     port: u16,
     deadline: Instant,
     stop: Option<&AtomicBool>,
+    pending_dns: &mut PendingDns,
 ) -> Result<Vec<SocketAddr>, PollError> {
     if is_cancelled(stop) {
         return Err(PollError::Cancelled);
@@ -195,20 +278,23 @@ fn resolve_target_addrs_within_deadline(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let host_owned = host.to_owned();
-    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<SocketAddr>>>(1);
-    let spawn_res = thread::Builder::new()
-        .name("btop-fleet-dns".to_owned())
-        .spawn(move || {
-            let res = (host_owned.as_str(), port)
-                .to_socket_addrs()
-                .map(Iterator::collect);
-            let _ = tx.send(res);
-        });
-    if let Err(err) = spawn_res {
-        return Err(PollError::ResolveFailed(format!(
-            "{host}:{port}: failed to spawn DNS worker: {err}"
-        )));
+    if pending_dns.in_flight.is_none() {
+        let host_owned = host.to_owned();
+        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<SocketAddr>>>(1);
+        let spawn_res = thread::Builder::new()
+            .name("btop-fleet-dns".to_owned())
+            .spawn(move || {
+                let res = (host_owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map(Iterator::collect);
+                let _ = tx.send(res);
+            });
+        if let Err(err) = spawn_res {
+            return Err(PollError::ResolveFailed(format!(
+                "{host}:{port}: failed to spawn DNS worker: {err}"
+            )));
+        }
+        pending_dns.in_flight = Some(rx);
     }
 
     loop {
@@ -225,8 +311,14 @@ fn resolve_target_addrs_within_deadline(
         } else {
             remaining
         };
-        match rx.recv_timeout(wait) {
+        let recv_res = pending_dns
+            .in_flight
+            .as_ref()
+            .expect("pending DNS receiver initialized")
+            .recv_timeout(wait);
+        match recv_res {
             Ok(Ok(addrs)) => {
+                pending_dns.in_flight = None;
                 if addrs.is_empty() {
                     return Err(PollError::ResolveFailed(format!(
                         "{host}:{port}: no addresses returned"
@@ -235,16 +327,20 @@ fn resolve_target_addrs_within_deadline(
                 return Ok(addrs);
             }
             Ok(Err(err)) => {
+                pending_dns.in_flight = None;
                 return Err(PollError::ResolveFailed(format!("{host}:{port}: {err}")));
             }
             Err(RecvTimeoutError::Timeout) => {
                 if remaining_until(deadline).is_none() {
+                    // Keep `pending_dns.in_flight` populated so the next poll awaits the same
+                    // in-flight lookup instead of spawning overlapping DNS worker threads.
                     return Err(PollError::Timeout(format!(
                         "DNS resolution timed out for '{host}:{port}'"
                     )));
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
+                pending_dns.in_flight = None;
                 return Err(PollError::ResolveFailed(format!(
                     "{host}:{port}: DNS worker terminated unexpectedly"
                 )));
@@ -695,14 +791,14 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_major_version_with_breaking_sample_shape_still_surfaces_version_mismatch() {
+    fn incompatible_major_version_with_breaking_metadata_and_sample_shapes_surfaces_mismatch() {
         let breaking_v2 = br#"{
             "schema_version": 2,
-            "agent_version": "2.0.0",
-            "os": "linux",
+            "agent_version": {"major": 2, "minor": 0},
+            "os": {"family": "linux"},
             "arch": "aarch64",
-            "interval_ms": 5000,
-            "now_ms": 20000,
+            "interval_ms": "5s",
+            "now_ms": "2026-11-29T00:00:00Z",
             "samples": [{
                 "timestamp_ms": 15000,
                 "cpu_busy_pct": "ninety-percent",
@@ -710,12 +806,73 @@ mod tests {
             }]
         }"#;
         let decoded = decode_fleet_samples_response(breaking_v2)
-            .expect("header probe must catch incompatible v2 before v1 sample decode fails");
+            .expect("version probe must catch incompatible v2 even if metadata types changed");
         assert_eq!(decoded.schema_version, 2);
         assert!(!decoded.is_schema_compatible());
-        assert_eq!(decoded.os, "linux");
         assert_eq!(decoded.arch, "aarch64");
         assert_eq!(decoded.samples.len(), 0);
+    }
+
+    #[test]
+    fn caps_oversized_remote_unavailable_reason_and_metadata_strings() {
+        let huge_reason = "x".repeat(65_536);
+        let huge_meta = "m".repeat(1_024);
+        let payload = serde_json::json!({
+            "schema_version": FLEET_SCHEMA_VERSION,
+            "agent_version": huge_meta,
+            "os": huge_meta,
+            "arch": huge_meta,
+            "interval_ms": 5000,
+            "now_ms": 10000,
+            "samples": [{
+                "timestamp_ms": 9000,
+                "cpu_busy_pct": {"state": "unavailable", "data": huge_reason},
+                "mem_used_bytes": 100,
+                "mem_total_bytes": 200,
+                "disk_max_used_pct": {"state": "available", "data": 50.0},
+                "disk_io": {"state": "unavailable", "data": huge_reason},
+                "net_io": {"state": "unavailable", "data": huge_reason},
+                "uptime_secs": 10
+            }]
+        });
+        let bytes = serde_json::to_vec(&payload).expect("serialize");
+        let decoded = decode_fleet_samples_response(&bytes).expect("decode capped payload");
+        assert!(decoded.agent_version.len() <= MAX_AGENT_META_STRING_BYTES);
+        assert!(decoded.os.len() <= MAX_AGENT_META_STRING_BYTES);
+        assert!(decoded.arch.len() <= MAX_AGENT_META_STRING_BYTES);
+        let sample = &decoded.samples[0];
+        if let DataState::Unavailable(ref msg) = sample.cpu_busy_pct {
+            assert!(msg.len() <= MAX_UNAVAILABLE_REASON_BYTES);
+        } else {
+            panic!("expected Unavailable cpu_busy_pct");
+        }
+        if let DataState::Unavailable(ref msg) = sample.disk_io {
+            assert!(msg.len() <= MAX_UNAVAILABLE_REASON_BYTES);
+        } else {
+            panic!("expected Unavailable disk_io");
+        }
+    }
+
+    #[test]
+    fn pending_dns_reuses_in_flight_lookup_instead_of_spawning_overlapping_threads() {
+        let (_tx, rx) = mpsc::sync_channel::<io::Result<Vec<SocketAddr>>>(1);
+        let mut pending = PendingDns {
+            in_flight: Some(rx),
+        };
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let err = resolve_target_addrs_within_deadline(
+            "stalled.invalid",
+            9127,
+            deadline,
+            None,
+            &mut pending,
+        )
+        .expect_err("stalled lookup must time out");
+        assert!(err.is_timeout());
+        assert!(
+            pending.in_flight.is_some(),
+            "in-flight lookup must stay registered so retries reuse it instead of spawning another thread"
+        );
     }
 
     #[test]

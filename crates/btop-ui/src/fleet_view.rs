@@ -389,7 +389,8 @@ struct TableColumns {
 
 impl TableColumns {
     fn for_width(inner_w: u16) -> Self {
-        if inner_w >= 140 {
+        if inner_w >= 145 {
+            // Wide tier: fixed(111) + 8 separators(8) + spark(min 12) + name(min 14) = 145.
             let status_w = 9;
             let os_w = 11;
             let cpu_w = 7;
@@ -399,7 +400,6 @@ impl TableColumns {
             let info_w = 20;
             let fixed = status_w + os_w + cpu_w + mem_w + disk_w + net_w + info_w + 8;
             let flex = inner_w.saturating_sub(fixed);
-            // Give sparkline up to 24 chars and give the rest to NODE so the table fills 200-col cleanly.
             let spark_w = (flex / 3).clamp(12, 24);
             let name_w = flex.saturating_sub(spark_w).max(14);
             Self {
@@ -413,7 +413,8 @@ impl TableColumns {
                 net_w,
                 info_w,
             }
-        } else if inner_w >= 104 {
+        } else if inner_w >= 114 {
+            // Medium tier: fixed(96) + 8 separators(8) + name(min 10) = 114.
             let status_w = 9;
             let os_w = 11;
             let cpu_w = 7;
@@ -435,8 +436,8 @@ impl TableColumns {
                 net_w,
                 info_w,
             }
-        } else if inner_w >= 72 {
-            // Compact 80-column layout: STATE NODE CPU MEM DISK NET UPTIME
+        } else if inner_w >= 71 {
+            // Compact 80-column tier: fixed(57) + 6 separators(6) + name(min 8) = 71.
             let status_w = 6;
             let cpu_w = 6;
             let mem_w = 12;
@@ -457,9 +458,7 @@ impl TableColumns {
                 info_w,
             }
         } else {
-            // Ultra-compact layout for 40..73 column terminals: STATE NODE CPU MEM UPTIME
-            // Fits strictly inside `inner_w >= 38` so status, name, CPU, memory, and stale/last-seen
-            // all stay visible without overflowing the box border.
+            // Ultra-compact tier for 40..72 column terminals: fixed(26) + 4 separators(4) + name(min 6) = 36 <= 38.
             let status_w = 5;
             let cpu_w = 6;
             let mem_w = 5;
@@ -478,6 +477,25 @@ impl TableColumns {
                 info_w,
             }
         }
+    }
+
+    #[cfg(test)]
+    fn total_allocated_width(self) -> u16 {
+        let mut total =
+            self.status_w + 1 + self.name_w + 1 + self.cpu_w + 1 + self.mem_w + 1 + self.info_w;
+        if self.os_w > 0 {
+            total += self.os_w + 1;
+        }
+        if self.spark_w > 0 {
+            total += self.spark_w + 1;
+        }
+        if self.disk_w > 0 {
+            total += self.disk_w + 1;
+        }
+        if self.net_w > 0 {
+            total += self.net_w + 1;
+        }
+        total
     }
 }
 
@@ -1884,6 +1902,34 @@ mod tests {
                 line.chars().count(),
                 40,
                 "row width must stay exactly 40 chars: {line:?}"
+            );
+        }
+
+        // Exhaustive check: across EVERY supported terminal width 40..=200, allocated columns
+        // never exceed `inner_w` and right borders remain intact.
+        for width in 40..=200u16 {
+            let inner_w = width - 2;
+            let cols = TableColumns::for_width(inner_w);
+            assert!(
+                cols.total_allocated_width() <= inner_w,
+                "width {width} (inner {inner_w}) allocated {} > {inner_w}",
+                cols.total_allocated_width()
+            );
+            let frame = render_fleet_frame(
+                &snap,
+                &FleetViewState::default(),
+                &Config::default(),
+                Size { width, height: 18 },
+            );
+            let row = frame.to_plain_text();
+            let data_line = row.lines().nth(2).expect("node row");
+            assert!(
+                data_line.ends_with('│'),
+                "width {width} overwrote right table border: {data_line:?}"
+            );
+            assert!(
+                data_line.contains("stale 28s"),
+                "width {width} clipped stale age: {data_line:?}"
             );
         }
     }

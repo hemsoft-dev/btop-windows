@@ -74,7 +74,7 @@ pub fn run_embedded_fleet_view(
     let poller =
         with_term_signals_masked(|| FleetPoller::start(targets, FleetPollerConfig::default()));
     let result = run_fleet_view_with_poller(guard, &poller, input, config, overrides, size, true);
-    poller.stop();
+    poller.stop_in_background();
     result
 }
 

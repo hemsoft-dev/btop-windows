@@ -16,7 +16,9 @@ use btop_model::{
 };
 
 use crate::client::{
-    DEFAULT_POLL_TIMEOUT, PollError, poll_agent_samples, poll_agent_samples_cancellable,
+    DEFAULT_POLL_TIMEOUT, MAX_AGENT_META_STRING_BYTES, PendingDns, PollError,
+    cap_node_sample_strings, cap_string_in_place, poll_agent_samples,
+    poll_agent_samples_cancellable,
 };
 
 /// Default client-side in-memory history retention window (`10 minutes`).
@@ -107,10 +109,13 @@ impl NodeTracker {
     /// Applies one decoded HTTP 200 [`FleetSamplesResponse`] from the remote Agent.
     pub fn apply_response(
         &mut self,
-        resp: FleetSamplesResponse,
+        mut resp: FleetSamplesResponse,
         now_instant: Instant,
         local_wall_ms: u64,
     ) {
+        cap_string_in_place(&mut resp.agent_version, MAX_AGENT_META_STRING_BYTES);
+        cap_string_in_place(&mut resp.os, MAX_AGENT_META_STRING_BYTES);
+        cap_string_in_place(&mut resp.arch, MAX_AGENT_META_STRING_BYTES);
         self.schema_version = Some(resp.schema_version);
         if !resp.agent_version.is_empty() {
             self.agent_version = Some(resp.agent_version.clone());
@@ -153,10 +158,11 @@ impl NodeTracker {
             self.history.clear();
         }
 
-        for sample in resp.samples {
+        for mut sample in resp.samples {
             if sample.timestamp_ms <= self.cursor_ms {
                 continue;
             }
+            cap_node_sample_strings(&mut sample);
             self.cursor_ms = sample.timestamp_ms;
             self.history.push_back(sample);
         }
@@ -342,6 +348,24 @@ impl FleetPoller {
         self.shutdown_inner();
     }
 
+    /// Signals all per-node polling threads to stop immediately and joins them on a short-lived
+    /// background reaper thread so returning to the local TUI (`Tab`) never pauses on an in-flight
+    /// TCP connect handshake.
+    pub fn stop_in_background(mut self) {
+        self.signal_stop();
+        let handles: Vec<JoinHandle<()>> = self.workers.drain(..).collect();
+        if handles.is_empty() {
+            return;
+        }
+        let _ = thread::Builder::new()
+            .name("btop-fleet-reaper".to_owned())
+            .spawn(move || {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            });
+    }
+
     fn shutdown_inner(&mut self) {
         self.signal_stop();
         for handle in self.workers.drain(..) {
@@ -367,11 +391,18 @@ fn run_node_poll_loop(
     stop_flag: &AtomicBool,
     wake: &(Mutex<bool>, Condvar),
 ) {
+    let mut pending_dns = PendingDns::new();
     while !stop_flag.load(Ordering::Acquire) {
         let since_ms = tracker.lock().map_or(0, |guard| guard.cursor_ms());
 
-        let result =
-            poll_agent_samples_cancellable(host, port, since_ms, request_timeout, Some(stop_flag));
+        let result = poll_agent_samples_cancellable(
+            host,
+            port,
+            since_ms,
+            request_timeout,
+            Some(stop_flag),
+            &mut pending_dns,
+        );
         if matches!(result, Err(PollError::Cancelled)) || stop_flag.load(Ordering::Acquire) {
             break;
         }
