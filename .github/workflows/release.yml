@@ -38,11 +38,17 @@ jobs:
           else
             tag="${DISPATCH_TAG:-v0.3.0-dry-run}"
           fi
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+          case "$tag" in
+            *$'\n'* | *$'\r'*)
+              echo "Invalid release tag: multiline values are forbidden." >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
             echo "Invalid release tag format '$tag'. Expected pattern '^v[0-9A-Za-z._-]+$'." >&2
             exit 1
           fi
-          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          printf 'release_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: $tag"
 
   build-windows-x64:
@@ -128,6 +134,7 @@ jobs:
         with:
           name: dist-x86_64-windows
           path: dist/btop-windows-${{ needs.resolve-tag.outputs.release_tag }}-x86_64-windows.zip
+          overwrite: true
           if-no-files-found: error
 
   build-unix:
@@ -265,6 +272,7 @@ jobs:
         with:
           name: dist-${{ matrix.archive_suffix }}
           path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-${{ matrix.archive_suffix }}.tar.gz
+          overwrite: true
           if-no-files-found: error
 
   publish-release:
@@ -329,6 +337,7 @@ jobs:
             dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-linux-musl.tar.gz
             dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-macos.tar.gz
             dist/SHA256SUMS.txt
+          overwrite: true
           if-no-files-found: error
 
       - name: Publish GitHub Release (tagged pushes only)

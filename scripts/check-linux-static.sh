@@ -86,16 +86,26 @@ if printf '%s\n' "$dyn_section" | grep -Fq "(NEEDED)"; then
   exit 1
 fi
 
-# When running on the same architecture, verify ldd also reports static linkage.
+# When running on the same architecture, verify ldd explicitly reports static linkage.
 host_arch="$(uname -m)"
 if [ "$host_arch" = "$expected_arch" ] && command -v ldd >/dev/null 2>&1; then
-  ldd_out="$(ldd "$binary_path" 2>&1 || true)"
-  echo "[musl-audit] ldd: $ldd_out"
+  set +e
+  ldd_out="$(ldd "$binary_path" 2>&1)"
+  ldd_rc=$?
+  set -e
+  echo "[musl-audit] ldd (exit $ldd_rc): $ldd_out"
   if printf '%s\n' "$ldd_out" | grep -Eq '\.so(\.[0-9]+)?([[:space:]]|=>|$)'; then
     echo "[musl-audit] FAIL: ldd reported dynamic shared libraries:" >&2
     printf '%s\n' "$ldd_out" >&2
     exit 1
   fi
+  case "$ldd_out" in
+    *"statically linked"* | *"not a dynamic executable"* | *"not a valid dynamic program"*) ;;
+    *)
+      echo "[musl-audit] FAIL: ldd returned unexpected output (exit $ldd_rc): $ldd_out" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 size_bytes="$(wc -c < "$binary_path" | tr -d '[:space:]')"
