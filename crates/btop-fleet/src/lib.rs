@@ -16,7 +16,7 @@ use thiserror::Error;
 
 pub use client::{
     DEFAULT_POLL_TIMEOUT, MAX_HEADER_BYTES, MAX_RESPONSE_BYTES, PollError,
-    parse_http_response_body, poll_agent_samples,
+    decode_fleet_samples_response, parse_http_response_body, poll_agent_samples,
 };
 pub use net::{
     BackoffConfig, DEFAULT_BACKOFF_INITIAL_MS, DEFAULT_BACKOFF_MAX_MS, LocalInterfaceAddr,

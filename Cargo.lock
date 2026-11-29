@@ -101,6 +101,7 @@ name = "btop-fleet"
 version = "0.2.0"
 dependencies = [
  "btop-model",
+ "serde",
  "serde_json",
  "thiserror",
 ]

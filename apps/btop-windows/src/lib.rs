@@ -417,6 +417,8 @@ pub fn run_tui_loop(
                                     &mut guard, input, targets, &config, overrides, &mut size,
                                 )?;
                                 frames_rendered += fleet_frames;
+                                sampler.set_services_active(should_poll_services(size, &ui_state));
+                                let _ = cancel_invisible_modal(size, &mut ui_state, &mut prev_grid);
                                 prev_grid = None;
                                 dirty = true;
                                 if exit == fleet_tui::FleetViewExit::QuitApp {

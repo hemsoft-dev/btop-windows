@@ -15,7 +15,9 @@ use btop_model::{
     NodeStatus, classify_node_status,
 };
 
-use crate::client::{DEFAULT_POLL_TIMEOUT, PollError, poll_agent_samples};
+use crate::client::{
+    DEFAULT_POLL_TIMEOUT, PollError, poll_agent_samples, poll_agent_samples_cancellable,
+};
 
 /// Default client-side in-memory history retention window (`10 minutes`).
 pub const DEFAULT_CLIENT_RETENTION_MS: u64 = DEFAULT_AGENT_RETENTION_MINS * 60 * 1000;
@@ -326,17 +328,22 @@ impl FleetPoller {
         }
     }
 
+    /// Signals all per-node polling threads to stop without blocking on joins.
+    pub fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut stopped) = self.wake.0.lock() {
+            *stopped = true;
+            self.wake.1.notify_all();
+        }
+    }
+
     /// Signals all per-node polling threads to stop and waits for them to exit cleanly.
     pub fn stop(mut self) {
         self.shutdown_inner();
     }
 
     fn shutdown_inner(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Ok(mut stopped) = self.wake.0.lock() {
-            *stopped = true;
-            self.wake.1.notify_all();
-        }
+        self.signal_stop();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -363,7 +370,11 @@ fn run_node_poll_loop(
     while !stop_flag.load(Ordering::Acquire) {
         let since_ms = tracker.lock().map_or(0, |guard| guard.cursor_ms());
 
-        let result = poll_agent_samples(host, port, since_ms, request_timeout);
+        let result =
+            poll_agent_samples_cancellable(host, port, since_ms, request_timeout, Some(stop_flag));
+        if matches!(result, Err(PollError::Cancelled)) || stop_flag.load(Ordering::Acquire) {
+            break;
+        }
         let now_instant = Instant::now();
         let wall_ms = unix_wall_ms();
 
@@ -608,7 +619,7 @@ mod tests {
             if let Ok((mut stream, _)) = incompat_listener.accept() {
                 let mut req = [0u8; 512];
                 let _ = stream.read(&mut req);
-                let body = r#"{"schema_version":2,"agent_version":"2.0.0","os":"macos","arch":"aarch64","interval_ms":5000,"now_ms":10000,"extra_field":true,"samples":[]}"#;
+                let body = r#"{"schema_version":2,"agent_version":"2.0.0","os":"macos","arch":"aarch64","interval_ms":5000,"now_ms":10000,"extra_field":true,"samples":[{"cpu_busy_pct":"incompatible-type"}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

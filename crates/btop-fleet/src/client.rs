@@ -3,9 +3,13 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use btop_model::FleetSamplesResponse;
+use btop_model::{DataState, FleetSamplesResponse, NodeSample, is_compatible_fleet_schema};
+use serde::Deserialize;
 use thiserror::Error;
 
 /// Default total deadline for one synchronous Fleet Agent HTTP poll.
@@ -14,8 +18,13 @@ pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum accepted HTTP response header block size (16 KiB).
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 
-/// Maximum accepted HTTP response body size (1 MiB).
-pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum accepted HTTP response body size (4 MiB).
+///
+/// Covers the largest supported Agent `Ring` (`1s` interval x `60m` retention = 3,600 samples,
+/// roughly 1.4 MiB serialized) with headroom while bounding client memory strictly.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(100);
 
 /// Errors returned while polling a Fleet Agent over HTTP/1.1.
 #[derive(Debug, Error)]
@@ -24,6 +33,8 @@ pub enum PollError {
     ResolveFailed(String),
     #[error("poll timed out: {0}")]
     Timeout(String),
+    #[error("poll cancelled")]
+    Cancelled,
     #[error("failed to connect: {0}")]
     ConnectFailed(String),
     #[error("I/O error: {0}")]
@@ -39,10 +50,28 @@ pub enum PollError {
 }
 
 impl PollError {
-    /// Returns `true` when this error represents a network connect/read/write timeout.
+    /// Returns `true` when this error represents a network connect/read/write/DNS timeout.
     pub const fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout(_))
     }
+}
+
+/// Minimal header probe decoded before full v1 [`FleetSamplesResponse`] parsing so a newer major
+/// `schema_version` with incompatible sample field types still surfaces as an incompatible agent.
+#[derive(Debug, Deserialize)]
+struct FleetResponseHeader {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    agent_version: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    arch: String,
+    #[serde(default)]
+    interval_ms: u64,
+    #[serde(default)]
+    now_ms: u64,
 }
 
 /// Polls `http://{host}:{port}/v1/samples?since_ms={since_ms}` synchronously within `timeout`.
@@ -52,6 +81,17 @@ pub fn poll_agent_samples(
     since_ms: u64,
     timeout: Duration,
 ) -> Result<FleetSamplesResponse, PollError> {
+    poll_agent_samples_cancellable(host, port, since_ms, timeout, None)
+}
+
+/// Polls a Fleet Agent within `timeout`, aborting promptly if `stop` becomes `true`.
+pub(crate) fn poll_agent_samples_cancellable(
+    host: &str,
+    port: u16,
+    since_ms: u64,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<FleetSamplesResponse, PollError> {
     let effective_timeout = if timeout.is_zero() {
         Duration::from_millis(1)
     } else {
@@ -59,8 +99,8 @@ pub fn poll_agent_samples(
     };
     let deadline = Instant::now() + effective_timeout;
 
-    let addrs = resolve_target_addrs(host, port)?;
-    let mut stream = connect_within_deadline(&addrs, deadline)?;
+    let addrs = resolve_target_addrs_within_deadline(host, port, deadline, stop)?;
+    let mut stream = connect_within_deadline(&addrs, deadline, stop)?;
     let _ = stream.set_nodelay(true);
 
     let host_header = if host.contains(':') {
@@ -75,34 +115,154 @@ pub fn poll_agent_samples(
          Accept: application/json\r\n\r\n"
     );
 
-    write_all_within_deadline(&mut stream, request.as_bytes(), deadline)?;
-    let raw = read_http_response(&mut stream, deadline, MAX_HEADER_BYTES, MAX_RESPONSE_BYTES)?;
+    write_all_within_deadline(&mut stream, request.as_bytes(), deadline, stop)?;
+    let raw = read_http_response(
+        &mut stream,
+        deadline,
+        MAX_HEADER_BYTES,
+        MAX_RESPONSE_BYTES,
+        stop,
+    )?;
     let body = parse_http_response_body(&raw, MAX_RESPONSE_BYTES)?;
-    serde_json::from_slice(&body).map_err(|err| PollError::Json(err.to_string()))
+    decode_fleet_samples_response(&body)
 }
 
-fn resolve_target_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, PollError> {
+/// Decodes and validates a `GET /v1/samples` JSON body.
+///
+/// Probes `schema_version` first so a future major version with breaking `samples` types still
+/// returns an incompatible [`FleetSamplesResponse`] instead of failing with a JSON parse error.
+/// For compatible v1 payloads, verifies all floating-point percentages are finite so downstream
+/// headless JSON serialization can never emit `null` for `Inf`/`NaN`.
+pub fn decode_fleet_samples_response(body: &[u8]) -> Result<FleetSamplesResponse, PollError> {
+    if let Ok(header) = serde_json::from_slice::<FleetResponseHeader>(body)
+        && let Some(ver) = header.schema_version
+        && !is_compatible_fleet_schema(ver)
+    {
+        return Ok(FleetSamplesResponse {
+            schema_version: ver,
+            agent_version: header.agent_version,
+            os: header.os,
+            arch: header.arch,
+            interval_ms: header.interval_ms,
+            now_ms: header.now_ms,
+            samples: Vec::new(),
+        });
+    }
+
+    let resp: FleetSamplesResponse =
+        serde_json::from_slice(body).map_err(|err| PollError::Json(err.to_string()))?;
+    for sample in &resp.samples {
+        validate_node_sample_finiteness(sample)?;
+    }
+    Ok(resp)
+}
+
+fn validate_node_sample_finiteness(sample: &NodeSample) -> Result<(), PollError> {
+    if !data_state_f32_is_finite(&sample.cpu_busy_pct) {
+        return Err(PollError::Json(
+            "non-finite cpu_busy_pct value in NodeSample".to_owned(),
+        ));
+    }
+    if !data_state_f32_is_finite(&sample.disk_max_used_pct) {
+        return Err(PollError::Json(
+            "non-finite disk_max_used_pct value in NodeSample".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn data_state_f32_is_finite(state: &DataState<f32>) -> bool {
+    match state {
+        DataState::Available(v) | DataState::Stale { value: v, .. } => v.is_finite(),
+        DataState::WarmingUp | DataState::Denied | DataState::Unavailable(_) => true,
+    }
+}
+
+fn is_cancelled(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn resolve_target_addrs_within_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<SocketAddr>, PollError> {
+    if is_cancelled(stop) {
+        return Err(PollError::Cancelled);
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|err| PollError::ResolveFailed(format!("{host}:{port}: {err}")))?
-        .collect();
-    if addrs.is_empty() {
+
+    let host_owned = host.to_owned();
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<SocketAddr>>>(1);
+    let spawn_res = thread::Builder::new()
+        .name("btop-fleet-dns".to_owned())
+        .spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect);
+            let _ = tx.send(res);
+        });
+    if let Err(err) = spawn_res {
         return Err(PollError::ResolveFailed(format!(
-            "{host}:{port}: no addresses returned"
+            "{host}:{port}: failed to spawn DNS worker: {err}"
         )));
     }
-    Ok(addrs)
+
+    loop {
+        if is_cancelled(stop) {
+            return Err(PollError::Cancelled);
+        }
+        let Some(remaining) = remaining_until(deadline) else {
+            return Err(PollError::Timeout(format!(
+                "DNS resolution timed out for '{host}:{port}'"
+            )));
+        };
+        let wait = if stop.is_some() {
+            remaining.min(CANCEL_POLL_SLICE)
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Ok(addrs)) => {
+                if addrs.is_empty() {
+                    return Err(PollError::ResolveFailed(format!(
+                        "{host}:{port}: no addresses returned"
+                    )));
+                }
+                return Ok(addrs);
+            }
+            Ok(Err(err)) => {
+                return Err(PollError::ResolveFailed(format!("{host}:{port}: {err}")));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if remaining_until(deadline).is_none() {
+                    return Err(PollError::Timeout(format!(
+                        "DNS resolution timed out for '{host}:{port}'"
+                    )));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(PollError::ResolveFailed(format!(
+                    "{host}:{port}: DNS worker terminated unexpectedly"
+                )));
+            }
+        }
+    }
 }
 
 fn connect_within_deadline(
     addrs: &[SocketAddr],
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<TcpStream, PollError> {
     let mut last_err: Option<PollError> = None;
     for (idx, addr) in addrs.iter().enumerate() {
+        if is_cancelled(stop) {
+            return Err(PollError::Cancelled);
+        }
         let Some(remaining) = remaining_until(deadline) else {
             return Err(PollError::Timeout("connect deadline exceeded".to_owned()));
         };
@@ -131,12 +291,21 @@ fn write_all_within_deadline(
     stream: &mut TcpStream,
     mut buf: &[u8],
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<(), PollError> {
     while !buf.is_empty() {
+        if is_cancelled(stop) {
+            return Err(PollError::Cancelled);
+        }
         let Some(remaining) = remaining_until(deadline) else {
             return Err(PollError::Timeout("write deadline exceeded".to_owned()));
         };
-        let _ = stream.set_write_timeout(Some(remaining));
+        let wait = if stop.is_some() {
+            remaining.min(CANCEL_POLL_SLICE)
+        } else {
+            remaining
+        };
+        let _ = stream.set_write_timeout(Some(wait));
         match stream.write(buf) {
             Ok(0) => {
                 return Err(PollError::Io(
@@ -146,9 +315,14 @@ fn write_all_within_deadline(
             Ok(n) => buf = &buf[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if is_timeout_io(&err) => {
-                return Err(PollError::Timeout(format!(
-                    "request write timed out: {err}"
-                )));
+                if is_cancelled(stop) {
+                    return Err(PollError::Cancelled);
+                }
+                if remaining_until(deadline).is_none() {
+                    return Err(PollError::Timeout(format!(
+                        "request write timed out: {err}"
+                    )));
+                }
             }
             Err(err) => return Err(PollError::Io(err.to_string())),
         }
@@ -161,6 +335,7 @@ fn read_http_response(
     deadline: Instant,
     max_header_bytes: usize,
     max_body_bytes: usize,
+    stop: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, PollError> {
     let max_total = max_header_bytes.saturating_add(max_body_bytes);
     let mut buf = Vec::with_capacity(4096);
@@ -169,6 +344,9 @@ fn read_http_response(
     let mut chunk = [0u8; 8192];
 
     loop {
+        if is_cancelled(stop) {
+            return Err(PollError::Cancelled);
+        }
         if let Some(target_len) = expected_total
             && buf.len() >= target_len
         {
@@ -181,7 +359,12 @@ fn read_http_response(
                 "response read deadline exceeded".to_owned(),
             ));
         };
-        let _ = stream.set_read_timeout(Some(remaining));
+        let wait = if stop.is_some() {
+            remaining.min(CANCEL_POLL_SLICE)
+        } else {
+            remaining
+        };
+        let _ = stream.set_read_timeout(Some(wait));
 
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -215,9 +398,14 @@ fn read_http_response(
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if is_timeout_io(&err) => {
-                return Err(PollError::Timeout(format!(
-                    "response read timed out: {err}"
-                )));
+                if is_cancelled(stop) {
+                    return Err(PollError::Cancelled);
+                }
+                if remaining_until(deadline).is_none() {
+                    return Err(PollError::Timeout(format!(
+                        "response read timed out: {err}"
+                    )));
+                }
             }
             Err(err) => return Err(PollError::Io(err.to_string())),
         }
@@ -355,7 +543,6 @@ fn decode_chunked_body(mut input: &[u8], max_body_bytes: usize) -> Result<Vec<u8
         input = &input[crlf + 2..];
 
         if chunk_len == 0 {
-            // Require terminating CRLF (or trailers ending in CRLFCRLF).
             if input.starts_with(b"\r\n") || find_header_end(input).is_some() {
                 return Ok(out);
             }
@@ -410,6 +597,8 @@ fn is_timeout_io(err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use btop_model::{DiskIoRate, FLEET_SCHEMA_VERSION, NetIoRate};
+
     use super::*;
 
     #[test]
@@ -456,5 +645,114 @@ mod tests {
         )
         .expect_err("oversized body must error");
         assert!(matches!(err, PollError::ResponseTooLarge { limit: 10 }));
+    }
+
+    #[test]
+    fn rejects_f32_overflowing_percentages_that_would_serialize_as_null() {
+        let overflow_cpu = br#"{
+            "schema_version": 1,
+            "agent_version": "0.3.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "interval_ms": 5000,
+            "now_ms": 10000,
+            "samples": [{
+                "timestamp_ms": 9000,
+                "cpu_busy_pct": {"state": "available", "data": 1e40},
+                "mem_used_bytes": 100,
+                "mem_total_bytes": 200,
+                "disk_max_used_pct": {"state": "available", "data": 50.0},
+                "disk_io": {"state": "warming_up"},
+                "net_io": {"state": "warming_up"},
+                "uptime_secs": 10
+            }]
+        }"#;
+        let err = decode_fleet_samples_response(overflow_cpu)
+            .expect_err("1e40 overflowing f32 to infinity must be rejected");
+        assert!(matches!(err, PollError::Json(_)));
+
+        let overflow_disk = br#"{
+            "schema_version": 1,
+            "agent_version": "0.3.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "interval_ms": 5000,
+            "now_ms": 10000,
+            "samples": [{
+                "timestamp_ms": 9000,
+                "cpu_busy_pct": {"state": "available", "data": 25.0},
+                "mem_used_bytes": 100,
+                "mem_total_bytes": 200,
+                "disk_max_used_pct": {"state": "stale", "data": {"value": 1e40, "age_ms": 100}},
+                "disk_io": {"state": "warming_up"},
+                "net_io": {"state": "warming_up"},
+                "uptime_secs": 10
+            }]
+        }"#;
+        let err = decode_fleet_samples_response(overflow_disk)
+            .expect_err("stale 1e40 overflowing f32 to infinity must be rejected");
+        assert!(matches!(err, PollError::Json(_)));
+    }
+
+    #[test]
+    fn incompatible_major_version_with_breaking_sample_shape_still_surfaces_version_mismatch() {
+        let breaking_v2 = br#"{
+            "schema_version": 2,
+            "agent_version": "2.0.0",
+            "os": "linux",
+            "arch": "aarch64",
+            "interval_ms": 5000,
+            "now_ms": 20000,
+            "samples": [{
+                "timestamp_ms": 15000,
+                "cpu_busy_pct": "ninety-percent",
+                "mem_used_bytes": "not-a-u64"
+            }]
+        }"#;
+        let decoded = decode_fleet_samples_response(breaking_v2)
+            .expect("header probe must catch incompatible v2 before v1 sample decode fails");
+        assert_eq!(decoded.schema_version, 2);
+        assert!(!decoded.is_schema_compatible());
+        assert_eq!(decoded.os, "linux");
+        assert_eq!(decoded.arch, "aarch64");
+        assert_eq!(decoded.samples.len(), 0);
+    }
+
+    #[test]
+    fn max_supported_agent_ring_3600_samples_fits_inside_max_response_bytes() {
+        let mut samples = Vec::with_capacity(3_600);
+        for i in 0..3_600u64 {
+            samples.push(NodeSample {
+                timestamp_ms: 1_795_000_000_000 + i * 1_000,
+                cpu_busy_pct: DataState::Available(42.5),
+                mem_used_bytes: 16 * 1024 * 1024 * 1024,
+                mem_total_bytes: 64 * 1024 * 1024 * 1024,
+                disk_max_used_pct: DataState::Available(71.2),
+                disk_io: DataState::Available(DiskIoRate {
+                    read_bytes_per_sec: 12_345_678,
+                    write_bytes_per_sec: 6_789_012,
+                }),
+                net_io: DataState::Available(NetIoRate {
+                    rx_bytes_per_sec: 5_000_000,
+                    tx_bytes_per_sec: 1_000_000,
+                }),
+                uptime_secs: 123_456 + i,
+            });
+        }
+        let resp = FleetSamplesResponse {
+            schema_version: FLEET_SCHEMA_VERSION,
+            agent_version: "0.3.0".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            interval_ms: 1_000,
+            now_ms: 1_795_003_600_000,
+            samples,
+        };
+        let bytes = serde_json::to_vec(&resp).expect("serialize full 3600-sample ring");
+        assert!(
+            bytes.len() < MAX_RESPONSE_BYTES,
+            "full 1s x 60m ring ({} bytes) must fit inside MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})",
+            bytes.len()
+        );
     }
 }

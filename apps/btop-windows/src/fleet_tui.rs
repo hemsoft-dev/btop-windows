@@ -49,10 +49,16 @@ pub fn run_fleet_tui_loop(
 ) -> Result<u64, AppError> {
     let mut guard = TerminalGuard::enter()?;
     let mut size = guard.size().unwrap_or(DEFAULT_FLEET_TUI_SIZE);
-    let result = run_fleet_view_on_guard(
-        &mut guard, input, targets, config, overrides, &mut size, false,
+    let poller =
+        with_term_signals_masked(|| FleetPoller::start(targets, FleetPollerConfig::default()));
+    let result = run_fleet_view_with_poller(
+        &mut guard, &poller, input, config, overrides, &mut size, false,
     );
+    // Signal polling threads to stop and restore the terminal before blocking on worker joins so
+    // `q` / `Ctrl+C` leaves the alternate screen immediately even if a peer SYN is in flight.
+    poller.signal_stop();
     drop(guard);
+    poller.stop();
     result.map(|(frames, _)| frames)
 }
 
@@ -65,21 +71,22 @@ pub fn run_embedded_fleet_view(
     overrides: &ConfigOverrides,
     size: &mut Size,
 ) -> Result<(u64, FleetViewExit), AppError> {
-    run_fleet_view_on_guard(guard, input, targets, config, overrides, size, true)
+    let poller =
+        with_term_signals_masked(|| FleetPoller::start(targets, FleetPollerConfig::default()));
+    let result = run_fleet_view_with_poller(guard, &poller, input, config, overrides, size, true);
+    poller.stop();
+    result
 }
 
-fn run_fleet_view_on_guard(
+fn run_fleet_view_with_poller(
     guard: &mut TerminalGuard,
+    poller: &FleetPoller,
     input: &mut dyn InputSource,
-    targets: Vec<FleetNodeConfig>,
     config: &Config,
     overrides: &ConfigOverrides,
     size: &mut Size,
     can_toggle_local: bool,
 ) -> Result<(u64, FleetViewExit), AppError> {
-    let poller =
-        with_term_signals_masked(|| FleetPoller::start(targets, FleetPollerConfig::default()));
-
     let mut state = build_fleet_ui_state(config, overrides, can_toggle_local);
     let mut last_gen = poller.generation();
     let mut snapshot = poller.snapshot();
@@ -88,84 +95,74 @@ fn run_fleet_view_on_guard(
     let mut last_full_redraw = Instant::now();
     let mut dirty = true;
     let mut frames_rendered = 0u64;
-    let mut exit_reason = FleetViewExit::QuitApp;
 
-    let run_result: Result<(), AppError> = (|| {
-        loop {
-            let gen_now = poller.generation();
-            if gen_now != last_gen || last_clock_tick.elapsed() >= CLOCK_TICK_INTERVAL {
-                last_gen = gen_now;
-                last_clock_tick = Instant::now();
-                state.tz_offset_secs = btop_sys::local_utc_offset_secs();
-                snapshot = poller.snapshot();
-                dirty = true;
+    loop {
+        let gen_now = poller.generation();
+        if gen_now != last_gen || last_clock_tick.elapsed() >= CLOCK_TICK_INTERVAL {
+            last_gen = gen_now;
+            last_clock_tick = Instant::now();
+            state.tz_offset_secs = btop_sys::local_utc_offset_secs();
+            snapshot = poller.snapshot();
+            dirty = true;
+        }
+
+        let visible_rows = fleet_visible_rows(*size, snapshot.nodes.len());
+        state.clamp(snapshot.nodes.len(), visible_rows);
+
+        if last_full_redraw.elapsed() >= FULL_REDRAW_INTERVAL {
+            prev_grid = None;
+            dirty = true;
+        }
+
+        if dirty {
+            let is_full = prev_grid.is_none();
+            let encoder = DiffEncoder {
+                sync_output: config.terminal_sync,
+            };
+            let next_grid = render_fleet_frame(&snapshot, &state, config, *size);
+            let payload = encoder.encode(prev_grid.as_ref(), &next_grid);
+            guard.write_frame(&payload)?;
+            if is_full {
+                last_full_redraw = Instant::now();
             }
+            prev_grid = Some(next_grid);
+            frames_rendered += 1;
+            dirty = false;
+        }
 
-            let visible_rows = fleet_visible_rows(*size, snapshot.nodes.len());
-            state.clamp(snapshot.nodes.len(), visible_rows);
-
-            if last_full_redraw.elapsed() >= FULL_REDRAW_INTERVAL {
-                prev_grid = None;
-                dirty = true;
-            }
-
-            if dirty {
-                let is_full = prev_grid.is_none();
-                let encoder = DiffEncoder {
-                    sync_output: config.terminal_sync,
-                };
-                let next_grid = render_fleet_frame(&snapshot, &state, config, *size);
-                let payload = encoder.encode(prev_grid.as_ref(), &next_grid);
-                guard.write_frame(&payload)?;
-                if is_full {
-                    last_full_redraw = Instant::now();
-                }
-                prev_grid = Some(next_grid);
-                frames_rendered += 1;
-                dirty = false;
-            }
-
-            match input.poll(Duration::from_millis(50))? {
-                Some(event) => {
-                    match handle_fleet_event(
-                        event,
-                        guard,
-                        &snapshot,
-                        size,
-                        config,
-                        &mut state,
-                        visible_rows,
-                        &mut prev_grid,
-                    ) {
-                        FleetLoopAction::None => {}
-                        FleetLoopAction::Redraw => dirty = true,
-                        FleetLoopAction::ReturnToLocal => {
-                            exit_reason = FleetViewExit::ReturnToLocal;
-                            break;
-                        }
-                        FleetLoopAction::Quit => {
-                            exit_reason = FleetViewExit::QuitApp;
-                            break;
-                        }
+        match input.poll(Duration::from_millis(50))? {
+            Some(event) => {
+                match handle_fleet_event(
+                    event,
+                    guard,
+                    &snapshot,
+                    size,
+                    config,
+                    &mut state,
+                    visible_rows,
+                    &mut prev_grid,
+                ) {
+                    FleetLoopAction::None => {}
+                    FleetLoopAction::Redraw => dirty = true,
+                    FleetLoopAction::ReturnToLocal => {
+                        return Ok((frames_rendered, FleetViewExit::ReturnToLocal));
+                    }
+                    FleetLoopAction::Quit => {
+                        return Ok((frames_rendered, FleetViewExit::QuitApp));
                     }
                 }
-                None => {
-                    if let Ok(live) = guard.size()
-                        && live != *size
-                    {
-                        *size = live;
-                        prev_grid = None;
-                        dirty = true;
-                    }
+            }
+            None => {
+                if let Ok(live) = guard.size()
+                    && live != *size
+                {
+                    *size = live;
+                    prev_grid = None;
+                    dirty = true;
                 }
             }
         }
-        Ok(())
-    })();
-
-    poller.stop();
-    run_result?;
-    Ok((frames_rendered, exit_reason))
+    }
 }
 
 fn build_fleet_ui_state(

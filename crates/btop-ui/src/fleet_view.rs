@@ -435,7 +435,7 @@ impl TableColumns {
                 net_w,
                 info_w,
             }
-        } else {
+        } else if inner_w >= 72 {
             // Compact 80-column layout: STATE NODE CPU MEM DISK NET UPTIME
             let status_w = 6;
             let cpu_w = 6;
@@ -454,6 +454,27 @@ impl TableColumns {
                 mem_w,
                 disk_w,
                 net_w,
+                info_w,
+            }
+        } else {
+            // Ultra-compact layout for 40..73 column terminals: STATE NODE CPU MEM UPTIME
+            // Fits strictly inside `inner_w >= 38` so status, name, CPU, memory, and stale/last-seen
+            // all stay visible without overflowing the box border.
+            let status_w = 5;
+            let cpu_w = 6;
+            let mem_w = 5;
+            let info_w = 10;
+            let used = status_w + cpu_w + mem_w + info_w + 4;
+            let name_w = inner_w.saturating_sub(used).max(6);
+            Self {
+                status_w,
+                name_w,
+                os_w: 0,
+                cpu_w,
+                spark_w: 0,
+                mem_w,
+                disk_w: 0,
+                net_w: 0,
                 info_w,
             }
         }
@@ -481,10 +502,14 @@ fn draw_table_header(grid: &mut Grid, x0: u16, y: u16, cols: TableColumns, theme
     }
     draw_text_right(grid, x, y, cols.mem_w, "MEMORY", fg, bg, true);
     x = x.saturating_add(cols.mem_w + 1);
-    draw_text_right(grid, x, y, cols.disk_w, "DISK", fg, bg, true);
-    x = x.saturating_add(cols.disk_w + 1);
-    draw_text_right(grid, x, y, cols.net_w, "NET RX/TX", fg, bg, true);
-    x = x.saturating_add(cols.net_w + 1);
+    if cols.disk_w > 0 {
+        draw_text_right(grid, x, y, cols.disk_w, "DISK", fg, bg, true);
+        x = x.saturating_add(cols.disk_w + 1);
+    }
+    if cols.net_w > 0 {
+        draw_text_right(grid, x, y, cols.net_w, "NET RX/TX", fg, bg, true);
+        x = x.saturating_add(cols.net_w + 1);
+    }
     draw_text_right(grid, x, y, cols.info_w, "UPTIME", fg, bg, true);
 }
 
@@ -672,12 +697,14 @@ fn draw_node_row(
                     format_compact_bytes(s.mem_used_bytes, base_10_sizes),
                     format_compact_bytes(s.mem_total_bytes, base_10_sizes)
                 )
-            } else {
+            } else if cols.mem_w >= 10 {
                 format!(
                     "{} {:>2.0}%",
                     format_compact_bytes(s.mem_used_bytes, base_10_sizes),
                     pct
                 )
+            } else {
+                format!("{pct:>3.0}%")
             };
             let fg = if is_selected {
                 base_fg
@@ -694,66 +721,72 @@ fn draw_node_row(
     x = x.saturating_add(cols.mem_w + 1);
 
     // Disk worst % + optional R/W rate
-    let (disk_text, disk_fg) = match sample {
-        Some(s) if !is_incompat => {
-            let pct_opt = match &s.disk_max_used_pct {
-                DataState::Available(p) | DataState::Stale { value: p, .. } => Some(*p),
-                _ => None,
-            };
-            let io_opt = match &s.disk_io {
-                DataState::Available(r) | DataState::Stale { value: r, .. } => Some(r),
-                _ => None,
-            };
-            let txt = match (pct_opt, io_opt) {
-                (Some(p), Some(io)) if cols.disk_w >= 20 => format!(
-                    "{p:>2.0}% R{} W{}",
-                    format_compact_rate(io.read_bytes_per_sec),
-                    format_compact_rate(io.write_bytes_per_sec)
-                ),
-                (Some(p), Some(io)) if cols.disk_w >= 14 => format!(
-                    "{p:>2.0}% {}",
-                    format_compact_rate(
-                        io.read_bytes_per_sec.saturating_add(io.write_bytes_per_sec)
-                    )
-                ),
-                (Some(p), _) => format!("{p:>3.0}%"),
-                (None, _) => "-".to_owned(),
-            };
-            let fg = if is_selected {
-                base_fg
-            } else if dimmed_row {
-                dim_fg
-            } else {
-                pct_opt.map_or(dim_fg, |p| theme.cpu_gradient(p))
-            };
-            (txt, fg)
-        }
-        _ => ("-".to_owned(), dim_fg),
-    };
-    draw_text_right(grid, x, y, cols.disk_w, &disk_text, disk_fg, row_bg, false);
-    x = x.saturating_add(cols.disk_w + 1);
+    if cols.disk_w > 0 {
+        let (disk_text, disk_fg) = match sample {
+            Some(s) if !is_incompat => {
+                let pct_opt = match &s.disk_max_used_pct {
+                    DataState::Available(p) | DataState::Stale { value: p, .. } => Some(*p),
+                    _ => None,
+                };
+                let io_opt = match &s.disk_io {
+                    DataState::Available(r) | DataState::Stale { value: r, .. } => Some(r),
+                    _ => None,
+                };
+                let txt = match (pct_opt, io_opt) {
+                    (Some(p), Some(io)) if cols.disk_w >= 20 => format!(
+                        "{p:>2.0}% R{} W{}",
+                        format_compact_rate(io.read_bytes_per_sec),
+                        format_compact_rate(io.write_bytes_per_sec)
+                    ),
+                    (Some(p), Some(io)) if cols.disk_w >= 14 => format!(
+                        "{p:>2.0}% {}",
+                        format_compact_rate(
+                            io.read_bytes_per_sec.saturating_add(io.write_bytes_per_sec)
+                        )
+                    ),
+                    (Some(p), _) => format!("{p:>3.0}%"),
+                    (None, _) => "-".to_owned(),
+                };
+                let fg = if is_selected {
+                    base_fg
+                } else if dimmed_row {
+                    dim_fg
+                } else {
+                    pct_opt.map_or(dim_fg, |p| theme.cpu_gradient(p))
+                };
+                (txt, fg)
+            }
+            _ => ("-".to_owned(), dim_fg),
+        };
+        draw_text_right(grid, x, y, cols.disk_w, &disk_text, disk_fg, row_bg, false);
+        x = x.saturating_add(cols.disk_w + 1);
+    }
 
     // Network RX/TX
-    let net_text = match sample.map(|s| &s.net_io) {
-        Some(DataState::Available(net) | DataState::Stale { value: net, .. }) if !is_incompat => {
-            format!(
-                "▼{} ▲{}",
-                format_compact_rate(net.rx_bytes_per_sec),
-                format_compact_rate(net.tx_bytes_per_sec)
-            )
-        }
-        Some(DataState::WarmingUp) if !is_incompat => "..".to_owned(),
-        _ => "-".to_owned(),
-    };
-    let net_fg = if is_selected {
-        base_fg
-    } else if dimmed_row {
-        dim_fg
-    } else {
-        theme.download_stops().sample(35.0)
-    };
-    draw_text_right(grid, x, y, cols.net_w, &net_text, net_fg, row_bg, false);
-    x = x.saturating_add(cols.net_w + 1);
+    if cols.net_w > 0 {
+        let net_text = match sample.map(|s| &s.net_io) {
+            Some(DataState::Available(net) | DataState::Stale { value: net, .. })
+                if !is_incompat =>
+            {
+                format!(
+                    "▼{} ▲{}",
+                    format_compact_rate(net.rx_bytes_per_sec),
+                    format_compact_rate(net.tx_bytes_per_sec)
+                )
+            }
+            Some(DataState::WarmingUp) if !is_incompat => "..".to_owned(),
+            _ => "-".to_owned(),
+        };
+        let net_fg = if is_selected {
+            base_fg
+        } else if dimmed_row {
+            dim_fg
+        } else {
+            theme.download_stops().sample(35.0)
+        };
+        draw_text_right(grid, x, y, cols.net_w, &net_text, net_fg, row_bg, false);
+        x = x.saturating_add(cols.net_w + 1);
+    }
 
     // Uptime / Stale age / Offline last-seen / Incompatible reason
     let (info_text, info_fg) = if is_incompat {
@@ -1803,6 +1836,54 @@ mod tests {
             assert!(
                 b.is_none(),
                 "expected blank sleep gap at bucket {idx}, got {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ultra_compact_40x12_table_stays_strictly_within_borders() {
+        let snap = FleetViewSnapshot {
+            captured_at_ms: 1_795_375_845_000,
+            nodes: vec![FleetViewNode {
+                info: FleetNodeSnapshot {
+                    name: "air".to_owned(),
+                    host: "air".to_owned(),
+                    port: 9127,
+                    status: NodeStatus::Stale,
+                    compatibility: DataState::Available(1),
+                    schema_version: Some(1),
+                    agent_version: Some("0.3.0".to_owned()),
+                    os: Some("macos".to_owned()),
+                    arch: Some("aarch64".to_owned()),
+                    interval_ms: Some(5_000),
+                    sample_age_ms: Some(28_000),
+                    last_seen_ms: Some(1_795_375_817_000),
+                    last_error: Some("timed out".to_owned()),
+                    sample_count: 1,
+                    latest: Some(sample(1_795_375_817_000, Some(22.0))),
+                },
+                history: vec![sample(1_795_375_817_000, Some(22.0))],
+            }],
+        };
+        let grid = render_fleet_frame(
+            &snap,
+            &FleetViewState::default(),
+            &Config::default(),
+            Size {
+                width: 40,
+                height: 12,
+            },
+        );
+        let text = grid.to_plain_text();
+        assert!(
+            text.contains("stale 28s"),
+            "40-col compact table must keep stale age visible inside borders:\n{text}"
+        );
+        for line in text.lines() {
+            assert_eq!(
+                line.chars().count(),
+                40,
+                "row width must stay exactly 40 chars: {line:?}"
             );
         }
     }
