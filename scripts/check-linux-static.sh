@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 
 # Audits a Linux musl release binary to confirm static linkage (zero dynamic
 # glibc or shared-library dependencies) and expected ELF 64-bit architecture.
@@ -100,7 +101,7 @@ if [ "$host_arch" = "$expected_arch" ] && command -v ldd >/dev/null 2>&1; then
     exit 1
   fi
   case "$ldd_out" in
-    *"statically linked"* | *"not a dynamic executable"* | *"not a valid dynamic program"*) ;;
+    *"statically linked"* | *"not a dynamic executable"* | *"not a valid dynamic program"* | *"Not a valid dynamic program"*) ;;
     *)
       echo "[musl-audit] FAIL: ldd returned unexpected output (exit $ldd_rc): $ldd_out" >&2
       exit 1

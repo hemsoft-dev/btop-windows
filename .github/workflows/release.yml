@@ -55,6 +55,8 @@ jobs:
     name: Build, audit PE imports, and package Windows 11 x64
     needs: resolve-tag
     runs-on: windows-latest
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
     env:
       RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
@@ -91,7 +93,8 @@ jobs:
           & $exe --default-config | Out-Null
           & $exe --schema fleet | Out-Null
 
-      - name: Package portable zip archive
+      - name: Package portable zip archive and record SHA-256
+        id: package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -129,6 +132,17 @@ jobs:
           Write-Host "Verified extracted archive ($themeCount themes) and running extracted --version:"
           & (Join-Path $verifyDir "btop.exe") --version
 
+          $archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($archiveSha256 -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid SHA-256 digest: $archiveSha256"
+          }
+          Write-Host "SHA-256 ($archiveName): $archiveSha256"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "sha256=$archiveSha256`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
       - name: Upload Windows archive artifact
         uses: actions/upload-artifact@v4
         with:
@@ -137,155 +151,140 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  build-unix:
-    name: Build, audit, and package ${{ matrix.label }}
+  build-linux-x64:
+    name: Build, audit, and package Linux x64 musl
     needs: resolve-tag
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
     env:
       RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Linux x64 musl
-            runs_on: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            archive_suffix: x86_64-linux-musl
-            is_linux_musl: true
-            expected_elf_arch: x86_64
-          - label: Linux ARM64 musl
-            runs_on: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            archive_suffix: aarch64-linux-musl
-            is_linux_musl: true
-            expected_elf_arch: aarch64
-          - label: macOS ARM64
-            runs_on: macos-latest
-            target: aarch64-apple-darwin
-            archive_suffix: aarch64-macos
-            is_linux_musl: false
-            expected_elf_arch: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain (${{ matrix.target }})
+      - name: Install stable Rust toolchain (x86_64-unknown-linux-musl)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary (${{ matrix.target }})
+      - name: Build static musl release binary (x86_64-unknown-linux-musl)
         shell: bash
         run: |
-          set -euo pipefail
-          cargo build --release --locked -p btop-fleet-cli --target "${{ matrix.target }}"
+          cargo build --release --locked -p btop-fleet-cli --bin btop-fleet --target x86_64-unknown-linux-musl
 
-      - name: Audit static musl linkage (Linux)
-        if: matrix.is_linux_musl
+      - name: Audit static linkage, smoke test, package, and hash
+        id: package
         shell: bash
         run: |
-          set -euo pipefail
-          bash scripts/check-linux-static.sh \
-            "target/${{ matrix.target }}/release/btop-fleet" \
-            "${{ matrix.expected_elf_arch }}"
+          bash scripts/package-unix-release.sh x86_64-unknown-linux-musl x86_64-linux-musl "$RELEASE_TAG" linux
 
-      - name: Audit Mach-O linkage (macOS arm64)
-        if: "!matrix.is_linux_musl"
-        shell: bash
-        run: |
-          set -euo pipefail
-          bin="target/${{ matrix.target }}/release/btop-fleet"
-          file_out="$(file -b "$bin")"
-          echo "[macos-audit] file: $file_out"
-          case "$file_out" in
-            *"Mach-O 64-bit executable arm64"*) ;;
-            *)
-              echo "[macos-audit] FAIL: expected Mach-O 64-bit arm64 binary, got: $file_out" >&2
-              exit 1
-              ;;
-          esac
-          libs="$(otool -L "$bin" | tail -n +2 | awk '{print $1}')"
-          echo "[macos-audit] Linked libraries:"
-          printf '%s\n' "$libs"
-          while IFS= read -r lib; do
-            [ -z "$lib" ] && continue
-            case "$lib" in
-              /usr/lib/* | /System/Library/*) ;;
-              *)
-                echo "[macos-audit] FAIL: unexpected non-system dylib dependency: $lib" >&2
-                exit 1
-                ;;
-            esac
-          done <<< "$libs"
-          echo "[macos-audit] PASS: arm64 Mach-O links Apple system libraries only."
-
-      - name: Smoke test release binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          bin="target/${{ matrix.target }}/release/btop-fleet"
-          "$bin" --version
-          "$bin" --help > /dev/null
-          "$bin" --default-config > /dev/null
-          "$bin" --schema fleet > /dev/null
-          "$bin" --json --diagnose --replay fixtures/win11-16core-dual-gpu-desktop.jsonl > /dev/null
-
-      - name: Package tar.gz archive and verify extraction
-        shell: bash
-        env:
-          ARCHIVE_SUFFIX: ${{ matrix.archive_suffix }}
-          TARGET_TRIPLE: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          archive_name="btop-fleet-${RELEASE_TAG}-${ARCHIVE_SUFFIX}.tar.gz"
-          rm -rf dist
-          mkdir -p dist/stage/themes dist/verify
-
-          cp "target/${TARGET_TRIPLE}/release/btop-fleet" dist/stage/btop-fleet
-          chmod 0755 dist/stage/btop-fleet
-          cp LICENSE NOTICE README.md dist/stage/
-          cp themes/*.theme dist/stage/themes/
-
-          tar -C dist/stage -czf "dist/${archive_name}" btop-fleet LICENSE NOTICE README.md themes
-          echo "Packaged archive: dist/${archive_name}"
-
-          tar -C dist/verify -xzf "dist/${archive_name}"
-          for item in btop-fleet LICENSE NOTICE README.md; do
-            if [ ! -f "dist/verify/${item}" ]; then
-              echo "Missing required release file in archive: ${item}" >&2
-              exit 1
-            fi
-          done
-          theme_count="$(find dist/verify/themes -maxdepth 1 -type f -name '*.theme' | wc -l | tr -d '[:space:]')"
-          if [ "$theme_count" -lt 1 ]; then
-            echo "Bundled themes/ directory is empty inside release archive" >&2
-            exit 1
-          fi
-          echo "Verified extracted archive (${theme_count} themes) and running extracted --version:"
-          ./dist/verify/btop-fleet --version
-
-      - name: Upload Unix archive artifact
+      - name: Upload Linux x64 musl archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.archive_suffix }}
-          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-${{ matrix.archive_suffix }}.tar.gz
+          name: dist-x86_64-linux-musl
+          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-x86_64-linux-musl.tar.gz
+          overwrite: true
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build, audit, and package Linux ARM64 musl
+    needs: resolve-tag
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static musl release binary (aarch64-unknown-linux-musl)
+        shell: bash
+        run: |
+          cargo build --release --locked -p btop-fleet-cli --bin btop-fleet --target aarch64-unknown-linux-musl
+
+      - name: Audit static linkage, smoke test, package, and hash
+        id: package
+        shell: bash
+        run: |
+          bash scripts/package-unix-release.sh aarch64-unknown-linux-musl aarch64-linux-musl "$RELEASE_TAG" linux
+
+      - name: Upload Linux ARM64 musl archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-aarch64-linux-musl
+          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-linux-musl.tar.gz
+          overwrite: true
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build, audit, and package macOS ARM64
+    needs: resolve-tag
+    runs-on: macos-latest
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (aarch64-apple-darwin)
+        shell: bash
+        run: |
+          cargo build --release --locked -p btop-fleet-cli --bin btop-fleet --target aarch64-apple-darwin
+
+      - name: Audit Mach-O linkage, smoke test, package, and hash
+        id: package
+        shell: bash
+        run: |
+          bash scripts/package-unix-release.sh aarch64-apple-darwin aarch64-macos "$RELEASE_TAG" macos
+
+      - name: Upload macOS ARM64 archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-aarch64-macos
+          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-macos.tar.gz
           overwrite: true
           if-no-files-found: error
 
   publish-release:
-    name: Generate unified SHA256SUMS.txt and publish GitHub Release
+    name: Verify build digests, emit SHA256SUMS.txt, and publish GitHub Release
     needs:
       - resolve-tag
       - build-windows-x64
-      - build-unix
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos-arm64
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+      SHA_AARCH64_LINUX_MUSL: ${{ needs.build-linux-arm64.outputs.sha256 }}
+      SHA_AARCH64_MACOS: ${{ needs.build-macos-arm64.outputs.sha256 }}
+      SHA_X86_64_LINUX_MUSL: ${{ needs.build-linux-x64.outputs.sha256 }}
+      SHA_X86_64_WINDOWS: ${{ needs.build-windows-x64.outputs.sha256 }}
     steps:
       - name: Download all 4 target archives
         uses: actions/download-artifact@v4
@@ -294,30 +293,33 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate and verify unified SHA256SUMS.txt
+      - name: Verify downloaded archives against build-job SHA-256 outputs
         shell: bash
         run: |
           set -euo pipefail
-          archives=(
-            "btop-fleet-${RELEASE_TAG}-aarch64-linux-musl.tar.gz"
-            "btop-fleet-${RELEASE_TAG}-aarch64-macos.tar.gz"
-            "btop-fleet-${RELEASE_TAG}-x86_64-linux-musl.tar.gz"
-            "btop-windows-${RELEASE_TAG}-x86_64-windows.zip"
-          )
-
-          for archive in "${archives[@]}"; do
-            if [ ! -f "dist/${archive}" ]; then
-              echo "Missing expected release archive: dist/${archive}" >&2
-              ls -la dist >&2
+          for digest in \
+            "$SHA_AARCH64_LINUX_MUSL" \
+            "$SHA_AARCH64_MACOS" \
+            "$SHA_X86_64_LINUX_MUSL" \
+            "$SHA_X86_64_WINDOWS"; do
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Missing or invalid build-job SHA-256 output: '$digest'" >&2
               exit 1
             fi
           done
 
+          printf '%s  %s\n' \
+            "$SHA_AARCH64_LINUX_MUSL" "btop-fleet-${RELEASE_TAG}-aarch64-linux-musl.tar.gz" \
+            "$SHA_AARCH64_MACOS"      "btop-fleet-${RELEASE_TAG}-aarch64-macos.tar.gz" \
+            "$SHA_X86_64_LINUX_MUSL"  "btop-fleet-${RELEASE_TAG}-x86_64-linux-musl.tar.gz" \
+            "$SHA_X86_64_WINDOWS"     "btop-windows-${RELEASE_TAG}-x86_64-windows.zip" \
+            > dist/SHA256SUMS.txt
+
+          echo "Verified build-job SHA256SUMS.txt:"
+          cat dist/SHA256SUMS.txt
+
           (
             cd dist
-            sha256sum "${archives[@]}" > SHA256SUMS.txt
-            echo "Generated SHA256SUMS.txt:"
-            cat SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
