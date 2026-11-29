@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fleet::{FleetNodeSnapshot, NodeStatus};
 use crate::json_output::JsonSections;
 use crate::proc_query::{
     HeadlessQuery, QueryFilter, build_acyclic_adjacency, compute_subtree_totals,
@@ -52,6 +53,7 @@ pub enum DiagnosticCategory {
     Disk,
     Network,
     Process,
+    Fleet,
 }
 
 /// Identifies the offending entity (process, disk volume, GPU, or network adapter) in a finding.
@@ -2022,6 +2024,257 @@ fn diagnose_summary_procs(
     }
 }
 
+/// Evaluates pure, deterministic Fleet health and bottleneck diagnostics across polled nodes
+/// for `fleet --json --diagnose`.
+#[allow(clippy::too_many_lines)]
+pub fn diagnose_fleet(nodes: &[FleetNodeSnapshot]) -> DiagnosticsReport {
+    const CPU_WARN_PCT: f64 = 85.0;
+    const CPU_CRIT_PCT: f64 = 95.0;
+    const MEM_WARN_PCT: f64 = 85.0;
+    const MEM_CRIT_PCT: f64 = 95.0;
+    const DISK_WARN_PCT: f64 = 85.0;
+    const DISK_CRIT_PCT: f64 = 95.0;
+
+    let mut ctx = EvalContext::default();
+    if nodes.is_empty() {
+        ctx.mark_skipped(
+            "fleet_connectivity",
+            DiagnosticCategory::Fleet,
+            "no fleet nodes configured",
+        );
+        return ctx.finish();
+    }
+
+    ctx.mark_evaluated("fleet_connectivity");
+    let mut cpu_eval = false;
+    let mut mem_eval = false;
+    let mut disk_eval = false;
+
+    for node in nodes {
+        let entity = Some(DiagnosticEntity {
+            name: Some(node.name.clone()),
+            ..DiagnosticEntity::default()
+        });
+
+        if let DataState::Unavailable(ref reason) = node.compatibility {
+            ctx.push_finding(
+                "fleet_agent_incompatible",
+                DiagnosticSeverity::Critical,
+                DiagnosticCategory::Fleet,
+                format!(
+                    "Node '{}' reported incompatible agent schema ({reason})",
+                    node.name
+                ),
+                DiagnosticEvidence {
+                    metric: "fleet.schema_version".to_owned(),
+                    observed: f64::from(node.schema_version.unwrap_or(0)),
+                    threshold: f64::from(crate::FLEET_SCHEMA_VERSION),
+                    unit: "version".to_owned(),
+                    entity: entity.clone(),
+                },
+            );
+            continue;
+        }
+
+        match node.status {
+            NodeStatus::Offline => {
+                ctx.push_finding(
+                    "fleet_node_offline",
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Fleet,
+                    format!("Node '{}' is offline", node.name),
+                    DiagnosticEvidence {
+                        metric: "fleet.node_online".to_owned(),
+                        observed: 0.0,
+                        threshold: 1.0,
+                        unit: "boolean".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+                continue;
+            }
+            NodeStatus::Stale => {
+                #[allow(clippy::cast_precision_loss)]
+                let age_ms = node.sample_age_ms.unwrap_or(0) as f64;
+                #[allow(clippy::cast_precision_loss)]
+                let threshold_ms = node
+                    .interval_ms
+                    .unwrap_or(crate::DEFAULT_AGENT_INTERVAL_SECS * 1000)
+                    .saturating_mul(3) as f64;
+                ctx.push_finding(
+                    "fleet_node_stale",
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Fleet,
+                    format!("Node '{}' telemetry is stale", node.name),
+                    DiagnosticEvidence {
+                        metric: "fleet.sample_age_ms".to_owned(),
+                        observed: age_ms,
+                        threshold: threshold_ms,
+                        unit: "ms".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+            }
+            NodeStatus::Online => {}
+        }
+
+        let Some(ref sample) = node.latest else {
+            continue;
+        };
+
+        if let Some(&cpu_pct) = state_ref(&sample.cpu_busy_pct) {
+            cpu_eval = true;
+            let observed = f64::from(cpu_pct);
+            if observed >= CPU_CRIT_PCT {
+                ctx.push_finding(
+                    "cpu_high_utilization",
+                    DiagnosticSeverity::Critical,
+                    DiagnosticCategory::Cpu,
+                    format!(
+                        "Node '{}' CPU utilization is critical ({observed:.1}%)",
+                        node.name
+                    ),
+                    DiagnosticEvidence {
+                        metric: "cpu.total_busy_pct".to_owned(),
+                        observed,
+                        threshold: CPU_CRIT_PCT,
+                        unit: "%".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+            } else if observed >= CPU_WARN_PCT {
+                ctx.push_finding(
+                    "cpu_high_utilization",
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Cpu,
+                    format!(
+                        "Node '{}' CPU utilization is high ({observed:.1}%)",
+                        node.name
+                    ),
+                    DiagnosticEvidence {
+                        metric: "cpu.total_busy_pct".to_owned(),
+                        observed,
+                        threshold: CPU_WARN_PCT,
+                        unit: "%".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+            }
+        }
+
+        if sample.mem_total_bytes > 0 {
+            mem_eval = true;
+            #[allow(clippy::cast_precision_loss)]
+            let mem_pct = (sample.mem_used_bytes as f64 / sample.mem_total_bytes as f64) * 100.0;
+            if mem_pct >= MEM_CRIT_PCT {
+                ctx.push_finding(
+                    "memory_high_utilization",
+                    DiagnosticSeverity::Critical,
+                    DiagnosticCategory::Memory,
+                    format!(
+                        "Node '{}' memory utilization is critical ({mem_pct:.1}%)",
+                        node.name
+                    ),
+                    DiagnosticEvidence {
+                        metric: "mem.used_pct".to_owned(),
+                        observed: mem_pct,
+                        threshold: MEM_CRIT_PCT,
+                        unit: "%".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+            } else if mem_pct >= MEM_WARN_PCT {
+                ctx.push_finding(
+                    "memory_high_utilization",
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Memory,
+                    format!(
+                        "Node '{}' memory utilization is high ({mem_pct:.1}%)",
+                        node.name
+                    ),
+                    DiagnosticEvidence {
+                        metric: "mem.used_pct".to_owned(),
+                        observed: mem_pct,
+                        threshold: MEM_WARN_PCT,
+                        unit: "%".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+            }
+        }
+
+        if let Some(&disk_pct) = state_ref(&sample.disk_max_used_pct) {
+            disk_eval = true;
+            let observed = f64::from(disk_pct);
+            if observed >= DISK_CRIT_PCT {
+                ctx.push_finding(
+                    "disk_high_utilization",
+                    DiagnosticSeverity::Critical,
+                    DiagnosticCategory::Disk,
+                    format!(
+                        "Node '{}' disk utilization is critical ({observed:.1}%)",
+                        node.name
+                    ),
+                    DiagnosticEvidence {
+                        metric: "disk.max_used_pct".to_owned(),
+                        observed,
+                        threshold: DISK_CRIT_PCT,
+                        unit: "%".to_owned(),
+                        entity: entity.clone(),
+                    },
+                );
+            } else if observed >= DISK_WARN_PCT {
+                ctx.push_finding(
+                    "disk_high_utilization",
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCategory::Disk,
+                    format!(
+                        "Node '{}' disk utilization is high ({observed:.1}%)",
+                        node.name
+                    ),
+                    DiagnosticEvidence {
+                        metric: "disk.max_used_pct".to_owned(),
+                        observed,
+                        threshold: DISK_WARN_PCT,
+                        unit: "%".to_owned(),
+                        entity,
+                    },
+                );
+            }
+        }
+    }
+
+    if cpu_eval {
+        ctx.mark_evaluated("fleet_node_cpu");
+    } else {
+        ctx.mark_skipped(
+            "fleet_node_cpu",
+            DiagnosticCategory::Cpu,
+            "no available fleet CPU samples",
+        );
+    }
+    if mem_eval {
+        ctx.mark_evaluated("fleet_node_memory");
+    } else {
+        ctx.mark_skipped(
+            "fleet_node_memory",
+            DiagnosticCategory::Memory,
+            "no available fleet memory samples",
+        );
+    }
+    if disk_eval {
+        ctx.mark_evaluated("fleet_node_disk");
+    } else {
+        ctx.mark_skipped(
+            "fleet_node_disk",
+            DiagnosticCategory::Disk,
+            "no available fleet disk samples",
+        );
+    }
+
+    ctx.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2463,5 +2716,111 @@ mod tests {
             .find(|f| f.code == "gpu_thermal_pressure")
             .expect("66C against 72C target must emit warning");
         assert_eq!(temp_finding.severity, DiagnosticSeverity::Warning);
+    }
+
+    #[test]
+    fn fleet_diagnostics_detects_connectivity_incompatibility_and_resource_pressure() {
+        use crate::fleet::{DiskIoRate, NetIoRate, NodeSample};
+
+        let online_hot = FleetNodeSnapshot {
+            name: "mini".to_owned(),
+            host: "mini".to_owned(),
+            port: 9127,
+            status: NodeStatus::Online,
+            compatibility: DataState::Available(1),
+            schema_version: Some(1),
+            agent_version: Some("0.3.0".to_owned()),
+            os: Some("linux".to_owned()),
+            arch: Some("x86_64".to_owned()),
+            interval_ms: Some(5_000),
+            sample_age_ms: Some(2_000),
+            last_seen_ms: Some(1_700_000_000_000),
+            last_error: None,
+            sample_count: 10,
+            latest: Some(NodeSample {
+                timestamp_ms: 1_700_000_000_000,
+                cpu_busy_pct: DataState::Available(96.5),
+                mem_used_bytes: 28 * 1024 * 1024 * 1024,
+                mem_total_bytes: 32 * 1024 * 1024 * 1024,
+                disk_max_used_pct: DataState::Available(92.0),
+                disk_io: DataState::Available(DiskIoRate::default()),
+                net_io: DataState::Available(NetIoRate::default()),
+                uptime_secs: 3600,
+            }),
+        };
+        let stale_node = FleetNodeSnapshot {
+            name: "air".to_owned(),
+            host: "air".to_owned(),
+            port: 9127,
+            status: NodeStatus::Stale,
+            compatibility: DataState::Available(1),
+            schema_version: Some(1),
+            agent_version: Some("0.3.0".to_owned()),
+            os: Some("macos".to_owned()),
+            arch: Some("aarch64".to_owned()),
+            interval_ms: Some(5_000),
+            sample_age_ms: Some(25_000),
+            last_seen_ms: Some(1_699_999_975_000),
+            last_error: Some("request timed out".to_owned()),
+            sample_count: 4,
+            latest: None,
+        };
+        let offline_node = FleetNodeSnapshot {
+            name: "laptop".to_owned(),
+            host: "laptop".to_owned(),
+            port: 9127,
+            status: NodeStatus::Offline,
+            compatibility: DataState::WarmingUp,
+            schema_version: None,
+            agent_version: None,
+            os: None,
+            arch: None,
+            interval_ms: None,
+            sample_age_ms: None,
+            last_seen_ms: None,
+            last_error: Some("connection refused".to_owned()),
+            sample_count: 0,
+            latest: None,
+        };
+        let incompatible_node = FleetNodeSnapshot {
+            name: "future-box".to_owned(),
+            host: "future-box".to_owned(),
+            port: 9127,
+            status: NodeStatus::Offline,
+            compatibility: DataState::Unavailable(crate::INCOMPATIBLE_AGENT_REASON.to_owned()),
+            schema_version: Some(2),
+            agent_version: Some("2.0.0".to_owned()),
+            os: Some("linux".to_owned()),
+            arch: Some("aarch64".to_owned()),
+            interval_ms: Some(5_000),
+            sample_age_ms: None,
+            last_seen_ms: Some(1_700_000_000_000),
+            last_error: Some(crate::INCOMPATIBLE_AGENT_REASON.to_owned()),
+            sample_count: 0,
+            latest: None,
+        };
+
+        let report = diagnose_fleet(&[online_hot, stale_node, offline_node, incompatible_node]);
+        assert_eq!(report.overall_status, HealthStatus::Critical);
+        assert!(report.findings.iter().any(|f| {
+            f.code == "fleet_agent_incompatible" && f.severity == DiagnosticSeverity::Critical
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.code == "fleet_node_offline"
+                && f.evidence.entity.as_ref().and_then(|e| e.name.as_deref()) == Some("laptop")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.code == "fleet_node_stale"
+                && f.evidence.entity.as_ref().and_then(|e| e.name.as_deref()) == Some("air")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.code == "cpu_high_utilization" && f.severity == DiagnosticSeverity::Critical
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.code == "memory_high_utilization" && f.severity == DiagnosticSeverity::Warning
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.code == "disk_high_utilization" && f.severity == DiagnosticSeverity::Warning
+        }));
     }
 }

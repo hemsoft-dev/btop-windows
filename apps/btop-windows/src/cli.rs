@@ -12,17 +12,18 @@ use std::time::{Duration, Instant};
 #[cfg(not(unix))]
 use btop_collect::{FreqMode, LiveCollector};
 use btop_collect::{LiveNodeCollector, NodeSampleSource, ReplaySource, SnapshotSource};
-use btop_config::Config;
+use btop_config::{Config, parse_fleet_nodes};
 use btop_fleet::{
-    AgentMetadata, AgentServer, BackoffConfig, FleetError, LocalInterfaceAddr, RingConfig,
-    ServerConfig, SharedRing, TailscaleBindOptions, start_tailscale_server_with_backoff,
-    validate_bind_addr, validate_explicit_bind_addr,
+    AgentMetadata, AgentServer, BackoffConfig, DEFAULT_POLL_TIMEOUT, FleetError, FleetNodeConfig,
+    LocalInterfaceAddr, RingConfig, ServerConfig, SharedRing, TailscaleBindOptions,
+    poll_fleet_once, start_tailscale_server_with_backoff, validate_bind_addr,
+    validate_explicit_bind_addr,
 };
 use btop_model::{
     DEFAULT_AGENT_INTERVAL_SECS, DEFAULT_AGENT_RETENTION_MINS, DEFAULT_FLEET_PORT, HeadlessQuery,
-    JsonSections, JsonSnapshotEnvelope, MAX_AGENT_INTERVAL_SECS, MAX_AGENT_RETENTION_MINS,
-    MIN_AGENT_INTERVAL_SECS, MIN_AGENT_RETENTION_MINS, ProcSortField, QueryFilter, SchemaMode,
-    ServiceStateFilter, build_json_schema,
+    JsonFleetEnvelope, JsonSections, JsonSnapshotEnvelope, MAX_AGENT_INTERVAL_SECS,
+    MAX_AGENT_RETENTION_MINS, MIN_AGENT_INTERVAL_SECS, MIN_AGENT_RETENTION_MINS, ProcSortField,
+    QueryFilter, SchemaMode, ServiceStateFilter, build_json_schema, diagnose_fleet,
 };
 use btop_sys::{
     BoundedStdout, TimerWake, UnbufferedStdout, WaitableWakeTimer, enumerate_local_interface_addrs,
@@ -180,7 +181,7 @@ struct Cli {
     #[arg(long = "diagnose", requires = "json")]
     diagnose: bool,
 
-    /// Print Draft 2020-12 JSON Schema for headless --json output and exit (all, snapshot, summary, diagnose, error)
+    /// Print Draft 2020-12 JSON Schema for headless --json output and exit (all, snapshot, summary, diagnose, error, fleet)
     #[arg(
         long = "schema",
         value_name = "MODE",
@@ -198,6 +199,36 @@ struct Cli {
 enum CliSubcommand {
     /// Run the permanently read-only Tailscale Fleet Agent HTTP ring server
     Agent(AgentArgs),
+    /// Open permanently read-only Fleet View TUI or emit headless Fleet JSON telemetry
+    Fleet(FleetArgs),
+}
+
+#[derive(Debug, Args)]
+struct FleetArgs {
+    /// Comma-separated Tailscale Fleet Agent targets (host[:port], overrides `fleet_nodes` in btop.conf)
+    #[arg(long = "nodes", value_name = "LIST")]
+    nodes: Option<String>,
+
+    /// Emit structured JSON Fleet telemetry to stdout without opening the interactive TUI
+    #[arg(long = "json")]
+    json: bool,
+
+    /// Pretty-print JSON output (requires --json)
+    #[arg(long = "pretty", requires = "json")]
+    pretty: bool,
+
+    /// Attach pure deterministic Fleet health and bottleneck diagnostics (requires --json)
+    #[arg(long = "diagnose", requires = "json")]
+    diagnose: bool,
+
+    /// Per-node HTTP poll timeout in milliseconds for --json mode (100-30000, default 2000)
+    #[arg(
+        long = "timeout-ms",
+        value_name = "MS",
+        requires = "json",
+        value_parser = clap::value_parser!(u64).range(100..=30_000)
+    )]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -467,6 +498,19 @@ fn run_cli_with_actions(bin_name: &'static str, live_actions: Option<LiveActionH
         return run_agent(bin_name, agent_args);
     }
 
+    if let Some(CliSubcommand::Fleet(ref fleet_args)) = cli.command {
+        if has_conflicting_fleet_top_level_flags(&cli) {
+            emit_error(
+                fleet_args.json,
+                fleet_args.pretty,
+                "cli_usage",
+                "top-level --json/--replay/--record/--schema/--default-config flags cannot be combined with `fleet`",
+            );
+            return ExitCode::from(2);
+        }
+        return run_fleet(&cli, fleet_args);
+    }
+
     if cli.default_config {
         print!("{}", Config::render_default_conf());
         return ExitCode::SUCCESS;
@@ -534,6 +578,122 @@ fn run_cli_with_actions(bin_name: &'static str, live_actions: Option<LiveActionH
         &overrides,
         live_actions,
     ) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn has_conflicting_fleet_top_level_flags(cli: &Cli) -> bool {
+    cli.filter.is_some()
+        || cli.preset.is_some()
+        || cli.update_ms.is_some()
+        || cli.default_config
+        || cli.record.is_some()
+        || cli.replay.is_some()
+        || cli.json
+        || cli.schema.is_some()
+}
+
+fn run_fleet(cli: &Cli, args: &FleetArgs) -> ExitCode {
+    use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let overrides = ConfigOverrides {
+        update_ms: None,
+        preset: None,
+        filter: None,
+        themes_dir: cli.themes_dir.clone(),
+        force_tty: cli.tty,
+        low_color: cli.low_color,
+    };
+
+    let config = match load_config(cli.config_file.as_deref(), &overrides) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            emit_error(
+                args.json,
+                args.pretty,
+                "config_error",
+                &format!("failed to load config: {err}"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let raw_nodes = args.nodes.as_deref().unwrap_or(config.fleet_nodes.as_str());
+    let parsed_targets = match parse_fleet_nodes(raw_nodes) {
+        Ok(targets) => targets,
+        Err(err) => {
+            emit_error(
+                args.json,
+                args.pretty,
+                "cli_usage",
+                &format!("invalid fleet node list: {err}"),
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    if parsed_targets.is_empty() {
+        emit_error(
+            args.json,
+            args.pretty,
+            "cli_usage",
+            "no fleet nodes configured; pass `--nodes <host1,host2>` or set `fleet_nodes` in btop.conf",
+        );
+        return ExitCode::from(2);
+    }
+
+    let targets: Vec<FleetNodeConfig> = parsed_targets
+        .into_iter()
+        .map(|t| FleetNodeConfig {
+            name: t.name,
+            host: t.host,
+            port: t.port,
+        })
+        .collect();
+
+    if args.json {
+        let timeout = args
+            .timeout_ms
+            .map_or(DEFAULT_POLL_TIMEOUT, Duration::from_millis);
+        let nodes = poll_fleet_once(&targets, timeout);
+        let captured_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let diagnostics = args.diagnose.then(|| diagnose_fleet(&nodes));
+        let envelope = JsonFleetEnvelope::new(
+            env!("CARGO_PKG_VERSION"),
+            captured_at_ms,
+            nodes,
+            diagnostics,
+        );
+        let serialized = if args.pretty {
+            serde_json::to_string_pretty(&envelope)
+        } else {
+            serde_json::to_string(&envelope)
+        };
+        let Ok(payload) = serialized else {
+            emit_error(
+                true,
+                args.pretty,
+                "serialize_error",
+                "failed to serialize fleet JSON envelope",
+            );
+            return ExitCode::FAILURE;
+        };
+        let mut stdout = io::stdout().lock();
+        if writeln!(stdout, "{payload}").is_err() || stdout.flush().is_err() {
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut input = CrosstermInput;
+    match crate::fleet_tui::run_fleet_tui_loop(targets, &mut input, &config, &overrides) {
         Ok(_) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");

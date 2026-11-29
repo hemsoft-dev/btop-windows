@@ -6,17 +6,27 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod net;
+pub mod poller;
 pub mod ring;
 pub mod server;
 
 use thiserror::Error;
 
+pub use client::{
+    DEFAULT_POLL_TIMEOUT, MAX_HEADER_BYTES, MAX_RESPONSE_BYTES, MAX_RESPONSE_SAMPLES, PollError,
+    decode_fleet_samples_response, parse_http_response_body, poll_agent_samples,
+};
 pub use net::{
     BackoffConfig, DEFAULT_BACKOFF_INITIAL_MS, DEFAULT_BACKOFF_MAX_MS, LocalInterfaceAddr,
     canonicalize_ip, is_allowed_bind_ip, is_allowed_peer_ip, is_tailscale_ip, is_tailscale_ipv4,
     is_tailscale_ipv6, resolve_tailscale_bind_addr_with_backoff, select_tailscale_bind_ip,
     validate_bind_addr, validate_explicit_bind_addr,
+};
+pub use poller::{
+    DEFAULT_CLIENT_RETENTION_MS, DEFAULT_MAX_SAMPLES_PER_NODE, FleetNodeConfig, FleetPoller,
+    FleetPollerConfig, NodeTracker, poll_fleet_once,
 };
 pub use ring::{AgentClock, Ring, RingConfig, apply_sleep_gap_guard, is_sleep_gap};
 pub use server::{

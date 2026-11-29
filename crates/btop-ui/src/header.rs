@@ -485,6 +485,42 @@ fn render_preset_badge(
     }
 }
 
+fn render_fleet_toggle_badge(
+    grid: &mut Grid,
+    left_id: BoxId,
+    left_rect: Rect,
+    theme: &ThemePalette,
+) {
+    if left_rect.width < 42 {
+        return;
+    }
+    let tag_w = u16::try_from("Tab:fleet".len() + 2).unwrap_or(11);
+    let min_span = tag_w.saturating_add(2);
+    let spans = free_top_border_spans(grid, left_rect);
+    let Some((span_start, span_end)) = spans
+        .into_iter()
+        .find(|&(s, e)| e.saturating_sub(s) >= min_span)
+    else {
+        return;
+    };
+    let tag_x = span_start.saturating_add(1);
+    let tag_max = tag_x.saturating_add(tag_w).min(span_end.saturating_sub(1));
+    if let Some(hit_rect) = draw_border_tag(
+        grid,
+        tag_x,
+        0,
+        tag_max,
+        None,
+        "Tab:fleet",
+        box_border_color(left_id, theme),
+        theme.main_fg,
+        theme.hi_fg,
+        theme.main_bg,
+    ) {
+        grid.hit_map.push(hit_rect, HitAction::ToggleFleetView);
+    }
+}
+
 /// Renders top header elements on row `0`: preset badge (`p0`), centered clock (`clock_format`),
 /// and optional battery indicator (`BAT ...`), placed strictly inside untouched top-border spans
 /// so they never overwrite panel titles or right-edge tags.
@@ -508,6 +544,9 @@ pub fn render_top_header(
 
     let (left_id, left_rect) = top_boxes[0];
     render_preset_badge(grid, left_id, left_rect, state, theme);
+    if !config.fleet_nodes.trim().is_empty() {
+        render_fleet_toggle_badge(grid, left_id, left_rect, theme);
+    }
 
     // Choose the widest top-row box as the host for the centered clock and optional battery.
     let (host_id, host_rect) = top_boxes

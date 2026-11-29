@@ -802,3 +802,212 @@ fn golden_theme_tokyo_night_120x40() {
         render_theme_golden("tokyo-night")
     );
 }
+
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn sample_fleet_snapshot() -> btop_model::FleetViewSnapshot {
+    use btop_model::{
+        DataState, DiskIoRate, FLEET_SCHEMA_VERSION, FleetNodeSnapshot, FleetViewNode,
+        FleetViewSnapshot, INCOMPATIBLE_AGENT_REASON, NetIoRate, NodeSample, NodeStatus,
+    };
+
+    let base_ts = 1_795_375_245_000u64; // 10 minutes before 2026-11-22 19:30:45 UTC
+    let end_ts = base_ts + 600_000;
+
+    let mut home_hist = Vec::new();
+    for step in 0..=120u64 {
+        let wave = ((step as f32 * 0.25).sin() * 18.0 + 34.0).clamp(5.0, 95.0);
+        home_hist.push(NodeSample {
+            timestamp_ms: base_ts + step * 5_000,
+            cpu_busy_pct: DataState::Available(wave),
+            mem_used_bytes: (18_000_000_000u64).saturating_add(step * 40_000_000),
+            mem_total_bytes: 64 * 1024 * 1024 * 1024,
+            disk_max_used_pct: DataState::Available(68.4),
+            disk_io: DataState::Available(DiskIoRate {
+                read_bytes_per_sec: 12_500_000 + (step % 7) * 4_000_000,
+                write_bytes_per_sec: 4_200_000 + (step % 5) * 1_500_000,
+            }),
+            net_io: DataState::Available(NetIoRate {
+                rx_bytes_per_sec: 14_000_000 + (step % 9) * 2_000_000,
+                tx_bytes_per_sec: 2_100_000 + (step % 4) * 500_000,
+            }),
+            uptime_secs: 4 * 86_400 + 12 * 3600 + step * 5,
+        });
+    }
+
+    // `mini` includes a clean 2.5-minute sleep/offline gap in the middle of its 10m history.
+    let mut mini_hist = Vec::new();
+    for step in 0..=120u64 {
+        if (40..=70).contains(&step) {
+            continue;
+        }
+        let wave = ((step as f32 * 0.3).cos() * 24.0 + 52.0).clamp(8.0, 96.0);
+        mini_hist.push(NodeSample {
+            timestamp_ms: base_ts + step * 5_000,
+            cpu_busy_pct: DataState::Available(wave),
+            mem_used_bytes: 11 * 1024 * 1024 * 1024,
+            mem_total_bytes: 32 * 1024 * 1024 * 1024,
+            disk_max_used_pct: DataState::Available(47.2),
+            disk_io: DataState::Available(DiskIoRate {
+                read_bytes_per_sec: 3_000_000 + (step % 6) * 2_000_000,
+                write_bytes_per_sec: 1_500_000 + (step % 4) * 1_000_000,
+            }),
+            net_io: DataState::Available(NetIoRate {
+                rx_bytes_per_sec: 6_500_000 + (step % 5) * 1_200_000,
+                tx_bytes_per_sec: 8_200_000 + (step % 6) * 900_000,
+            }),
+            uptime_secs: 18 * 86_400 + 6 * 3600 + step * 5,
+        });
+    }
+
+    // `air` is Stale (timed out 28s ago) and has disk_io Unavailable (macOS v1).
+    let mut air_hist = Vec::new();
+    for step in 0..=114u64 {
+        air_hist.push(NodeSample {
+            timestamp_ms: base_ts + step * 5_000,
+            cpu_busy_pct: DataState::Available(14.0 + (step % 8) as f32 * 2.5),
+            mem_used_bytes: 14 * 1024 * 1024 * 1024,
+            mem_total_bytes: 24 * 1024 * 1024 * 1024,
+            disk_max_used_pct: DataState::Available(73.0),
+            disk_io: DataState::Unavailable("macOS disk I/O unavailable in v1".to_owned()),
+            net_io: DataState::Available(NetIoRate {
+                rx_bytes_per_sec: 850_000,
+                tx_bytes_per_sec: 220_000,
+            }),
+            uptime_secs: 2 * 86_400 + 4 * 3600,
+        });
+    }
+
+    FleetViewSnapshot {
+        captured_at_ms: end_ts,
+        nodes: vec![
+            FleetViewNode {
+                info: FleetNodeSnapshot {
+                    name: "home".to_owned(),
+                    host: "home".to_owned(),
+                    port: 9127,
+                    status: NodeStatus::Online,
+                    compatibility: DataState::Available(FLEET_SCHEMA_VERSION),
+                    schema_version: Some(FLEET_SCHEMA_VERSION),
+                    agent_version: Some("0.3.0".to_owned()),
+                    os: Some("windows".to_owned()),
+                    arch: Some("x86_64".to_owned()),
+                    interval_ms: Some(5_000),
+                    sample_age_ms: Some(1_200),
+                    last_seen_ms: Some(end_ts),
+                    last_error: None,
+                    sample_count: home_hist.len(),
+                    latest: home_hist.last().cloned(),
+                },
+                history: home_hist,
+            },
+            FleetViewNode {
+                info: FleetNodeSnapshot {
+                    name: "mini".to_owned(),
+                    host: "mini".to_owned(),
+                    port: 9127,
+                    status: NodeStatus::Online,
+                    compatibility: DataState::Available(FLEET_SCHEMA_VERSION),
+                    schema_version: Some(FLEET_SCHEMA_VERSION),
+                    agent_version: Some("0.3.0".to_owned()),
+                    os: Some("linux".to_owned()),
+                    arch: Some("x86_64".to_owned()),
+                    interval_ms: Some(5_000),
+                    sample_age_ms: Some(2_000),
+                    last_seen_ms: Some(end_ts),
+                    last_error: None,
+                    sample_count: mini_hist.len(),
+                    latest: mini_hist.last().cloned(),
+                },
+                history: mini_hist,
+            },
+            FleetViewNode {
+                info: FleetNodeSnapshot {
+                    name: "air".to_owned(),
+                    host: "air".to_owned(),
+                    port: 9127,
+                    status: NodeStatus::Stale,
+                    compatibility: DataState::Available(FLEET_SCHEMA_VERSION),
+                    schema_version: Some(FLEET_SCHEMA_VERSION),
+                    agent_version: Some("0.3.0".to_owned()),
+                    os: Some("macos".to_owned()),
+                    arch: Some("aarch64".to_owned()),
+                    interval_ms: Some(5_000),
+                    sample_age_ms: Some(28_000),
+                    last_seen_ms: Some(end_ts - 28_000),
+                    last_error: Some("poll timed out".to_owned()),
+                    sample_count: air_hist.len(),
+                    latest: air_hist.last().cloned(),
+                },
+                history: air_hist,
+            },
+            FleetViewNode {
+                info: FleetNodeSnapshot {
+                    name: "laptop".to_owned(),
+                    host: "laptop".to_owned(),
+                    port: 9127,
+                    status: NodeStatus::Offline,
+                    compatibility: DataState::WarmingUp,
+                    schema_version: None,
+                    agent_version: None,
+                    os: Some("windows".to_owned()),
+                    arch: Some("x86_64".to_owned()),
+                    interval_ms: Some(5_000),
+                    sample_age_ms: None,
+                    last_seen_ms: Some(end_ts - 180_000),
+                    last_error: Some("connection refused".to_owned()),
+                    sample_count: 0,
+                    latest: None,
+                },
+                history: Vec::new(),
+            },
+            FleetViewNode {
+                info: FleetNodeSnapshot {
+                    name: "future-box".to_owned(),
+                    host: "future-box".to_owned(),
+                    port: 9127,
+                    status: NodeStatus::Offline,
+                    compatibility: DataState::Unavailable(INCOMPATIBLE_AGENT_REASON.to_owned()),
+                    schema_version: Some(2),
+                    agent_version: Some("2.0.0".to_owned()),
+                    os: Some("linux".to_owned()),
+                    arch: Some("aarch64".to_owned()),
+                    interval_ms: Some(5_000),
+                    sample_age_ms: None,
+                    last_seen_ms: Some(end_ts),
+                    last_error: Some(INCOMPATIBLE_AGENT_REASON.to_owned()),
+                    sample_count: 0,
+                    latest: None,
+                },
+                history: Vec::new(),
+            },
+        ],
+    }
+}
+
+fn render_fleet_golden(selected: usize, width: u16, height: u16) -> String {
+    let snap = sample_fleet_snapshot();
+    let config = Config::default();
+    let state = btop_ui::FleetViewState {
+        selected,
+        scroll_offset: 0,
+        tz_offset_secs: 0,
+        can_toggle_local: true,
+        resolved_theme: None,
+    };
+    btop_ui::render_fleet_frame(&snap, &state, &config, Size { width, height }).to_plain_text()
+}
+
+#[test]
+fn golden_fleet_view_80x24() {
+    insta::assert_snapshot!("fleet_view_80x24", render_fleet_golden(1, 80, 24));
+}
+
+#[test]
+fn golden_fleet_view_120x40() {
+    insta::assert_snapshot!("fleet_view_120x40", render_fleet_golden(1, 120, 40));
+}
+
+#[test]
+fn golden_fleet_view_200x60() {
+    insta::assert_snapshot!("fleet_view_200x60", render_fleet_golden(1, 200, 60));
+}

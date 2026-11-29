@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::DataState;
+use crate::diagnose::DiagnosticsReport;
+use crate::json_output::JSON_SCHEMA_VERSION;
 
 /// Major wire schema version for `GET /v1/samples`.
 pub const FLEET_SCHEMA_VERSION: u32 = 1;
@@ -156,6 +158,100 @@ pub const fn classify_node_status(
         }
         Some(_) if reachable || timed_out => NodeStatus::Stale,
         _ => NodeStatus::Offline,
+    }
+}
+
+/// Point-in-time health and latest telemetry reading for one configured Fleet `Node`.
+///
+/// Used both in headless `fleet --json` output and as the summary metadata row for `Fleet View`.
+/// Permanently read-only and minimal: never includes usernames, processes, GPUs, or OS services.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetNodeSnapshot {
+    /// Display name for the configured node (`MagicDNS` name or `host:port`).
+    pub name: String,
+    /// Hostname or IP address dialed by Fleet View.
+    pub host: String,
+    /// TCP port dialed by Fleet View.
+    pub port: u16,
+    /// Classified health state (`online`, `stale`, `offline`).
+    pub status: NodeStatus,
+    /// Wire compatibility (`Available(schema_version)` when supported, `WarmingUp` before first
+    /// reply, or `Unavailable("incompatible agent")` on unsupported major version).
+    pub compatibility: DataState<u32>,
+    /// Remote Agent wire schema version when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    /// Remote Agent semantic version when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    /// Remote host OS identifier (`"windows"`, `"linux"`, `"macos"`) when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Remote host CPU architecture (`"x86_64"`, `"aarch64"`) when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// Remote Agent sampling interval in milliseconds when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    /// Age of the latest sample in milliseconds, if a sample is retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_age_ms: Option<u64>,
+    /// Local Unix wall-clock timestamp (ms) of the last successful poll in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
+    /// Most recent poll or protocol error message, when the latest poll did not succeed cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Number of retained chronological `NodeSample` points currently buffered for this node.
+    pub sample_count: usize,
+    /// Most recent `NodeSample` received from this node, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<NodeSample>,
+}
+
+/// Interactive `Fleet View` representation of one `Node`, pairing its summary metadata with the
+/// in-memory retained `Ring` history used to render the 10-minute detail strip without extra RPCs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetViewNode {
+    pub info: FleetNodeSnapshot,
+    pub history: Vec<NodeSample>,
+}
+
+/// Immutable frame input passed to the pure `Fleet View` renderer (`btop-ui`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FleetViewSnapshot {
+    /// Local wall-clock Unix timestamp (ms) when this frame snapshot was assembled.
+    pub captured_at_ms: u64,
+    /// Configured Fleet nodes in deterministic order.
+    pub nodes: Vec<FleetViewNode>,
+}
+
+/// Top-level JSON envelope emitted to stdout by `btop fleet --json` / `btop-fleet fleet --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonFleetEnvelope {
+    pub schema_version: u32,
+    pub btop_version: String,
+    pub captured_at_ms: u64,
+    pub nodes: Vec<FleetNodeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticsReport>,
+}
+
+impl JsonFleetEnvelope {
+    /// Builds a versioned headless Fleet JSON envelope from polled node snapshots.
+    pub fn new(
+        btop_version: impl Into<String>,
+        captured_at_ms: u64,
+        nodes: Vec<FleetNodeSnapshot>,
+        diagnostics: Option<DiagnosticsReport>,
+    ) -> Self {
+        Self {
+            schema_version: JSON_SCHEMA_VERSION,
+            btop_version: btop_version.into(),
+            captured_at_ms,
+            nodes,
+            diagnostics,
+        }
     }
 }
 
