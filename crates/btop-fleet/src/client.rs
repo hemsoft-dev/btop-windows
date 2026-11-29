@@ -1,15 +1,21 @@
 //! Synchronous HTTP/1.1 client for polling `GET /v1/samples?since_ms=<cursor>` from
 //! Tailscale Fleet Agents using strictly `std::net` with bounded deadlines and response sizes.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use btop_model::{DataState, FleetSamplesResponse, NodeSample, is_compatible_fleet_schema};
-use serde::Deserialize;
+use btop_model::{
+    DataState, FleetSamplesResponse, MAX_AGENT_RETENTION_MINS, MIN_AGENT_INTERVAL_SECS, NodeSample,
+    is_compatible_fleet_schema,
+};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 /// Default total deadline for one synchronous Fleet Agent HTTP poll.
@@ -24,6 +30,15 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// roughly 1.4 MiB serialized) with headroom while bounding client memory strictly.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum number of [`NodeSample`] items accepted in one response during JSON decoding.
+///
+/// Matches the maximum supported Agent ring capacity (`60m / 1s = 3,600` samples), preventing a
+/// small wire payload full of `{}` defaults from amplifying into huge decoded allocations.
+pub const MAX_RESPONSE_SAMPLES: usize = 3_600;
+
+const _: () =
+    assert!(MAX_RESPONSE_SAMPLES as u64 == MAX_AGENT_RETENTION_MINS * 60 / MIN_AGENT_INTERVAL_SECS);
+
 /// Maximum UTF-8 byte length retained for Agent metadata strings (`agent_version`, `os`, `arch`).
 pub const MAX_AGENT_META_STRING_BYTES: usize = 64;
 
@@ -32,17 +47,81 @@ pub const MAX_UNAVAILABLE_REASON_BYTES: usize = 128;
 
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(100);
 
-/// Single-flight DNS lookup slot held per polling worker so a stalled resolver never accumulates
-/// overlapping background DNS threads across retries.
-#[derive(Debug, Default)]
-pub(crate) struct PendingDns {
-    in_flight: Option<mpsc::Receiver<io::Result<Vec<SocketAddr>>>>,
+type DnsResult = Result<Vec<SocketAddr>, String>;
+
+/// Shared single-flight DNS lookup slot keyed by `(host_lowercase, port)` so neither poll retries
+/// nor repeated Fleet View toggles ever spawn overlapping resolver threads for the same host.
+#[derive(Debug)]
+struct InFlightDns {
+    state: Mutex<Option<DnsResult>>,
+    done: Condvar,
 }
 
-impl PendingDns {
-    pub(crate) const fn new() -> Self {
-        Self { in_flight: None }
+impl InFlightDns {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            done: Condvar::new(),
+        }
     }
+
+    fn complete(&self, result: DnsResult) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(result);
+        self.done.notify_all();
+    }
+
+    fn wait_until(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Vec<SocketAddr>, PollError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(ref res) = *guard {
+                return match res {
+                    Ok(addrs) if !addrs.is_empty() => Ok(addrs.clone()),
+                    Ok(_) => Err(PollError::ResolveFailed(format!(
+                        "{host}:{port}: no addresses returned"
+                    ))),
+                    Err(msg) => Err(PollError::ResolveFailed(msg.clone())),
+                };
+            }
+            if is_cancelled(stop) {
+                return Err(PollError::Cancelled);
+            }
+            let Some(remaining) = remaining_until(deadline) else {
+                return Err(PollError::Timeout(format!(
+                    "DNS resolution timed out for '{host}:{port}'"
+                )));
+            };
+            let wait = if stop.is_some() {
+                remaining.min(CANCEL_POLL_SLICE)
+            } else {
+                remaining
+            };
+            let (next_guard, _) = self
+                .done
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+}
+
+type DnsRegistry = Mutex<HashMap<(String, u16), Arc<InFlightDns>>>;
+
+fn dns_registry() -> &'static DnsRegistry {
+    static REGISTRY: OnceLock<DnsRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Errors returned while polling a Fleet Agent over HTTP/1.1.
@@ -84,6 +163,58 @@ struct SchemaVersionProbe {
     schema_version: Option<u32>,
 }
 
+/// Wire mirror of [`FleetSamplesResponse`] that bounds the decoded `samples` vector to
+/// [`MAX_RESPONSE_SAMPLES`] during streaming deserialization before full allocation occurs.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct BoundedFleetSamplesResponse {
+    schema_version: u32,
+    agent_version: String,
+    os: String,
+    arch: String,
+    interval_ms: u64,
+    now_ms: u64,
+    #[serde(deserialize_with = "deserialize_bounded_samples")]
+    samples: Vec<NodeSample>,
+}
+
+fn deserialize_bounded_samples<'de, D>(deserializer: D) -> Result<Vec<NodeSample>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedSamplesVisitor;
+
+    impl<'de> Visitor<'de> for BoundedSamplesVisitor {
+        type Value = Vec<NodeSample>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "a sequence of at most {MAX_RESPONSE_SAMPLES} NodeSample objects"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_RESPONSE_SAMPLES);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(sample) = seq.next_element::<NodeSample>()? {
+                if out.len() >= MAX_RESPONSE_SAMPLES {
+                    return Err(de::Error::custom(format!(
+                        "samples array exceeded maximum capacity of {MAX_RESPONSE_SAMPLES} entries"
+                    )));
+                }
+                out.push(sample);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedSamplesVisitor)
+}
+
 /// Polls `http://{host}:{port}/v1/samples?since_ms={since_ms}` synchronously within `timeout`.
 pub fn poll_agent_samples(
     host: &str,
@@ -91,19 +222,17 @@ pub fn poll_agent_samples(
     since_ms: u64,
     timeout: Duration,
 ) -> Result<FleetSamplesResponse, PollError> {
-    let mut pending_dns = PendingDns::new();
-    poll_agent_samples_cancellable(host, port, since_ms, timeout, None, &mut pending_dns)
+    poll_agent_samples_cancellable(host, port, since_ms, timeout, None)
 }
 
-/// Polls a Fleet Agent within `timeout`, aborting promptly if `stop` becomes `true` and reusing
-/// any still-blocked DNS lookup in `pending_dns` instead of spawning duplicate resolver threads.
+/// Polls a Fleet Agent within `timeout`, aborting promptly if `stop` becomes `true` and sharing
+/// process-wide single-flight DNS lookups per `(host, port)`.
 pub(crate) fn poll_agent_samples_cancellable(
     host: &str,
     port: u16,
     since_ms: u64,
     timeout: Duration,
     stop: Option<&AtomicBool>,
-    pending_dns: &mut PendingDns,
 ) -> Result<FleetSamplesResponse, PollError> {
     let effective_timeout = if timeout.is_zero() {
         Duration::from_millis(1)
@@ -112,7 +241,7 @@ pub(crate) fn poll_agent_samples_cancellable(
     };
     let deadline = Instant::now() + effective_timeout;
 
-    let addrs = resolve_target_addrs_within_deadline(host, port, deadline, stop, pending_dns)?;
+    let addrs = resolve_target_addrs_within_deadline(host, port, deadline, stop)?;
     let mut stream = connect_within_deadline(&addrs, deadline, stop)?;
     let _ = stream.set_nodelay(true);
 
@@ -144,8 +273,9 @@ pub(crate) fn poll_agent_samples_cancellable(
 ///
 /// Probes `schema_version` first without requiring v1 metadata or sample field types so any future
 /// major version still returns an incompatible [`FleetSamplesResponse`] instead of failing with a
-/// JSON parse error. For compatible v1 payloads, verifies all floating-point percentages are finite
-/// and caps remote string lengths to bound client memory.
+/// JSON parse error. For compatible v1 payloads, enforces [`MAX_RESPONSE_SAMPLES`] during
+/// streaming deserialization, verifies all floating-point percentages are finite, and caps remote
+/// string lengths to bound client memory.
 pub fn decode_fleet_samples_response(body: &[u8]) -> Result<FleetSamplesResponse, PollError> {
     if let Ok(probe) = serde_json::from_slice::<SchemaVersionProbe>(body)
         && let Some(ver) = probe.schema_version
@@ -163,8 +293,17 @@ pub fn decode_fleet_samples_response(body: &[u8]) -> Result<FleetSamplesResponse
         });
     }
 
-    let mut resp: FleetSamplesResponse =
+    let bounded: BoundedFleetSamplesResponse =
         serde_json::from_slice(body).map_err(|err| PollError::Json(err.to_string()))?;
+    let mut resp = FleetSamplesResponse {
+        schema_version: bounded.schema_version,
+        agent_version: bounded.agent_version,
+        os: bounded.os,
+        arch: bounded.arch,
+        interval_ms: bounded.interval_ms,
+        now_ms: bounded.now_ms,
+        samples: bounded.samples,
+    };
     for sample in &resp.samples {
         validate_node_sample_finiteness(sample)?;
     }
@@ -269,7 +408,6 @@ fn resolve_target_addrs_within_deadline(
     port: u16,
     deadline: Instant,
     stop: Option<&AtomicBool>,
-    pending_dns: &mut PendingDns,
 ) -> Result<Vec<SocketAddr>, PollError> {
     if is_cancelled(stop) {
         return Err(PollError::Cancelled);
@@ -278,75 +416,57 @@ fn resolve_target_addrs_within_deadline(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    if pending_dns.in_flight.is_none() {
-        let host_owned = host.to_owned();
-        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<SocketAddr>>>(1);
-        let spawn_res = thread::Builder::new()
-            .name("btop-fleet-dns".to_owned())
-            .spawn(move || {
-                let res = (host_owned.as_str(), port)
-                    .to_socket_addrs()
-                    .map(Iterator::collect);
-                let _ = tx.send(res);
-            });
-        if let Err(err) = spawn_res {
-            return Err(PollError::ResolveFailed(format!(
-                "{host}:{port}: failed to spawn DNS worker: {err}"
-            )));
-        }
-        pending_dns.in_flight = Some(rx);
+    let key = (host.to_ascii_lowercase(), port);
+    let slot = get_or_spawn_in_flight_dns(dns_registry(), key, host, port)?;
+    slot.wait_until(host, port, deadline, stop)
+}
+
+fn get_or_spawn_in_flight_dns(
+    registry: &'static DnsRegistry,
+    key: (String, u16),
+    host: &str,
+    port: u16,
+) -> Result<Arc<InFlightDns>, PollError> {
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(&key) {
+        return Ok(Arc::clone(existing));
     }
 
-    loop {
-        if is_cancelled(stop) {
-            return Err(PollError::Cancelled);
-        }
-        let Some(remaining) = remaining_until(deadline) else {
-            return Err(PollError::Timeout(format!(
-                "DNS resolution timed out for '{host}:{port}'"
-            )));
-        };
-        let wait = if stop.is_some() {
-            remaining.min(CANCEL_POLL_SLICE)
-        } else {
-            remaining
-        };
-        let recv_res = pending_dns
-            .in_flight
-            .as_ref()
-            .expect("pending DNS receiver initialized")
-            .recv_timeout(wait);
-        match recv_res {
-            Ok(Ok(addrs)) => {
-                pending_dns.in_flight = None;
-                if addrs.is_empty() {
-                    return Err(PollError::ResolveFailed(format!(
-                        "{host}:{port}: no addresses returned"
-                    )));
-                }
-                return Ok(addrs);
-            }
-            Ok(Err(err)) => {
-                pending_dns.in_flight = None;
-                return Err(PollError::ResolveFailed(format!("{host}:{port}: {err}")));
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if remaining_until(deadline).is_none() {
-                    // Keep `pending_dns.in_flight` populated so the next poll awaits the same
-                    // in-flight lookup instead of spawning overlapping DNS worker threads.
-                    return Err(PollError::Timeout(format!(
-                        "DNS resolution timed out for '{host}:{port}'"
-                    )));
+    let slot = Arc::new(InFlightDns::new());
+    let worker_slot = Arc::clone(&slot);
+    let host_owned = host.to_owned();
+    let remove_key = key.clone();
+
+    let spawn_res = thread::Builder::new()
+        .name("btop-fleet-dns".to_owned())
+        .spawn(move || {
+            let result = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect)
+                .map_err(|err| format!("{host_owned}:{port}: {err}"));
+            {
+                let mut reg = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if reg
+                    .get(&remove_key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &worker_slot))
+                {
+                    reg.remove(&remove_key);
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                pending_dns.in_flight = None;
-                return Err(PollError::ResolveFailed(format!(
-                    "{host}:{port}: DNS worker terminated unexpectedly"
-                )));
-            }
-        }
+            worker_slot.complete(result);
+        });
+
+    if let Err(err) = spawn_res {
+        return Err(PollError::ResolveFailed(format!(
+            "{host}:{port}: failed to spawn DNS worker: {err}"
+        )));
     }
+    map.insert(key, Arc::clone(&slot));
+    Ok(slot)
 }
 
 fn connect_within_deadline(
@@ -854,25 +974,64 @@ mod tests {
     }
 
     #[test]
-    fn pending_dns_reuses_in_flight_lookup_instead_of_spawning_overlapping_threads() {
-        let (_tx, rx) = mpsc::sync_channel::<io::Result<Vec<SocketAddr>>>(1);
-        let mut pending = PendingDns {
-            in_flight: Some(rx),
-        };
-        let deadline = Instant::now() + Duration::from_millis(20);
-        let err = resolve_target_addrs_within_deadline(
-            "stalled.invalid",
-            9127,
-            deadline,
-            None,
-            &mut pending,
-        )
-        .expect_err("stalled lookup must time out");
-        assert!(err.is_timeout());
-        assert!(
-            pending.in_flight.is_some(),
-            "in-flight lookup must stay registered so retries reuse it instead of spawning another thread"
+    fn rejects_decoded_samples_exceeding_max_response_samples_cap() {
+        // 3,601 minimal `{}` objects sit well under the 4 MiB wire cap (~11 KiB) yet would
+        // amplify into full NodeSample structs if not rejected during streaming deserialization.
+        let mut json = String::from(
+            r#"{"schema_version":1,"agent_version":"0.3.0","os":"linux","arch":"x86_64","interval_ms":1000,"now_ms":5000,"samples":["#,
         );
+        for i in 0..=MAX_RESPONSE_SAMPLES {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str("{}");
+        }
+        json.push_str("]}");
+        assert!(json.len() < MAX_RESPONSE_BYTES);
+
+        let err = decode_fleet_samples_response(json.as_bytes())
+            .expect_err("more than MAX_RESPONSE_SAMPLES entries must be rejected during decode");
+        assert!(matches!(err, PollError::Json(_)));
+    }
+
+    #[test]
+    fn process_wide_dns_registry_reuses_in_flight_slot_across_reopened_callers() {
+        let key = ("stalled-fleet-host.invalid".to_owned(), 9127);
+        let slot = Arc::new(InFlightDns::new());
+        {
+            let mut reg = dns_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.insert(key.clone(), Arc::clone(&slot));
+        }
+
+        // First call times out against the existing in-flight lookup.
+        let err1 = resolve_target_addrs_within_deadline(
+            "stalled-fleet-host.invalid",
+            9127,
+            Instant::now() + Duration::from_millis(15),
+            None,
+        )
+        .expect_err("first stalled lookup must time out");
+        assert!(err1.is_timeout());
+
+        // Second call (e.g. after reopening Fleet View) shares the exact same in-flight slot.
+        let shared = get_or_spawn_in_flight_dns(
+            dns_registry(),
+            key.clone(),
+            "stalled-fleet-host.invalid",
+            9127,
+        )
+        .expect("reuse slot");
+        assert!(Arc::ptr_eq(&slot, &shared));
+
+        // Clean up test entry from process-wide registry.
+        {
+            let mut reg = dns_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.remove(&key);
+        }
     }
 
     #[test]

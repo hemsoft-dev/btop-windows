@@ -15,7 +15,7 @@ pub mod server;
 use thiserror::Error;
 
 pub use client::{
-    DEFAULT_POLL_TIMEOUT, MAX_HEADER_BYTES, MAX_RESPONSE_BYTES, PollError,
+    DEFAULT_POLL_TIMEOUT, MAX_HEADER_BYTES, MAX_RESPONSE_BYTES, MAX_RESPONSE_SAMPLES, PollError,
     decode_fleet_samples_response, parse_http_response_body, poll_agent_samples,
 };
 pub use net::{

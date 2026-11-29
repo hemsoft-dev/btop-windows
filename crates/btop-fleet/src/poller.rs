@@ -16,9 +16,8 @@ use btop_model::{
 };
 
 use crate::client::{
-    DEFAULT_POLL_TIMEOUT, MAX_AGENT_META_STRING_BYTES, PendingDns, PollError,
-    cap_node_sample_strings, cap_string_in_place, poll_agent_samples,
-    poll_agent_samples_cancellable,
+    DEFAULT_POLL_TIMEOUT, MAX_AGENT_META_STRING_BYTES, PollError, cap_node_sample_strings,
+    cap_string_in_place, poll_agent_samples, poll_agent_samples_cancellable,
 };
 
 /// Default client-side in-memory history retention window (`10 minutes`).
@@ -104,6 +103,16 @@ impl NodeTracker {
     /// Returns the Agent-clock `since_ms` cursor to pass on the next incremental poll.
     pub const fn cursor_ms(&self) -> u64 {
         self.cursor_ms
+    }
+
+    /// Computes the effective sleep interval before the next poll, adapting down to the remote
+    /// Agent's advertised `interval_ms` so fast Agents (for example `--interval 1`, whose stale
+    /// threshold is 3s) are polled frequently enough to stay `Online`.
+    pub fn effective_poll_interval(&self, default_interval: Duration) -> Duration {
+        let floor = Duration::from_millis(250);
+        let base = default_interval.max(floor);
+        self.interval_ms
+            .map_or(base, |ms| Duration::from_millis(ms).min(base).max(floor))
     }
 
     /// Applies one decoded HTTP 200 [`FleetSamplesResponse`] from the remote Agent.
@@ -391,30 +400,26 @@ fn run_node_poll_loop(
     stop_flag: &AtomicBool,
     wake: &(Mutex<bool>, Condvar),
 ) {
-    let mut pending_dns = PendingDns::new();
     while !stop_flag.load(Ordering::Acquire) {
         let since_ms = tracker.lock().map_or(0, |guard| guard.cursor_ms());
 
-        let result = poll_agent_samples_cancellable(
-            host,
-            port,
-            since_ms,
-            request_timeout,
-            Some(stop_flag),
-            &mut pending_dns,
-        );
+        let result =
+            poll_agent_samples_cancellable(host, port, since_ms, request_timeout, Some(stop_flag));
         if matches!(result, Err(PollError::Cancelled)) || stop_flag.load(Ordering::Acquire) {
             break;
         }
         let now_instant = Instant::now();
         let wall_ms = unix_wall_ms();
 
-        if let Ok(mut guard) = tracker.lock() {
+        let sleep_interval = if let Ok(mut guard) = tracker.lock() {
             match result {
                 Ok(resp) => guard.apply_response(resp, now_instant, wall_ms),
                 Err(err) => guard.apply_error(&err),
             }
-        }
+            guard.effective_poll_interval(poll_interval)
+        } else {
+            poll_interval
+        };
         generation.fetch_add(1, Ordering::AcqRel);
 
         if stop_flag.load(Ordering::Acquire) {
@@ -423,7 +428,7 @@ fn run_node_poll_loop(
         if let Ok(guard) = wake.0.lock()
             && !*guard
         {
-            let _ = wake.1.wait_timeout(guard, poll_interval);
+            let _ = wake.1.wait_timeout(guard, sleep_interval);
         }
     }
 }
@@ -616,6 +621,41 @@ mod tests {
         );
         assert_eq!(s_incompat.info.status, NodeStatus::Offline);
         assert_eq!(s_incompat.history.len(), 0);
+    }
+
+    #[test]
+    fn effective_poll_interval_adapts_down_for_one_second_agents() {
+        let t0 = Instant::now();
+        let mut fast_tracker = NodeTracker::new(
+            FleetNodeConfig {
+                name: "fast".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 9127,
+            },
+            60_000,
+            60,
+        );
+        assert_eq!(
+            fast_tracker.effective_poll_interval(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        fast_tracker.apply_response(
+            FleetSamplesResponse {
+                schema_version: FLEET_SCHEMA_VERSION,
+                agent_version: "0.3.0".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                interval_ms: 1_000,
+                now_ms: 5_000,
+                samples: vec![make_sample(5_000, 12.0)],
+            },
+            t0,
+            1_700_000_020_000,
+        );
+        assert_eq!(
+            fast_tracker.effective_poll_interval(Duration::from_secs(5)),
+            Duration::from_secs(1)
+        );
     }
 
     #[test]

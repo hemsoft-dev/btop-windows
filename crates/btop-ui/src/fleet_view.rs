@@ -991,7 +991,7 @@ fn render_selected_detail(
     let trailing_age_ms = if node.info.status == NodeStatus::Online {
         0
     } else {
-        node.info.sample_age_ms.unwrap_or(0).min(DETAIL_WINDOW_MS)
+        node.info.sample_age_ms.unwrap_or(0)
     };
     let window_end_ms = newest_ts.saturating_add(trailing_age_ms);
 
@@ -1856,6 +1856,21 @@ mod tests {
                 "expected blank sleep gap at bucket {idx}, got {b:?}"
             );
         }
+
+        // Samples strictly older than the 10-minute window must age off completely (all None)
+        // instead of remaining pinned in bucket 0.
+        let expired_window_end = base + 600_000 + DETAIL_WINDOW_MS + 5_000;
+        let expired_buckets =
+            build_timeline_buckets(&history, 5_000, expired_window_end, 60, |s| {
+                match s.cpu_busy_pct {
+                    DataState::Available(v) => Some(v),
+                    _ => None,
+                }
+            });
+        assert!(
+            expired_buckets.iter().all(Option::is_none),
+            "expired samples older than 10m must age off completely from the detail graph"
+        );
     }
 
     #[test]
