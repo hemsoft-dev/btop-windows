@@ -4,6 +4,7 @@
 
 pub mod cpu_box;
 pub mod disk_view;
+pub mod fleet_view;
 pub mod gpu_box;
 pub mod header;
 pub mod layout;
@@ -27,6 +28,9 @@ use btop_model::{DataState, GpuSnapshot, ProcessIdentity, Snapshot};
 use btop_term::{Grid, Size};
 
 pub use disk_view::{format_rate_bytes_per_sec, parse_io_graph_speeds};
+pub use fleet_view::{
+    FleetViewState, build_timeline_buckets, fleet_visible_rows, render_fleet_frame,
+};
 pub use gpu_box::format_compact_gpu_summary;
 pub use header::{format_battery, format_clock};
 pub use layout::{

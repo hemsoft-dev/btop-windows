@@ -203,6 +203,7 @@ fn send_agent_http(addr: &str, request: &str) -> String {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn btop_fleet_agent_rejects_wildcard_bind_and_serves_samples_over_loopback() {
     use std::process::Stdio;
     use std::time::Duration;
@@ -311,4 +312,64 @@ fn btop_fleet_agent_rejects_wildcard_bind_and_serves_samples_over_loopback() {
         "POST /v1/samples HTTP/1.1\r\nHost: {addr_part}\r\nContent-Length: 0\r\n\r\n"
     ));
     assert!(raw_post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    // 3. Headless `fleet --json --diagnose` against live loopback agent + closed offline port,
+    // validated against `--schema fleet` and `--schema all`.
+    let closed_port = {
+        let tmp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed temp");
+        tmp.local_addr().expect("addr").port()
+    };
+    let nodes_arg = format!("{addr_part},127.0.0.1:{closed_port}");
+    let mut fleet_cmd = Command::new(fleet_bin());
+    fleet_cmd.args([
+        "fleet",
+        "--nodes",
+        &nodes_arg,
+        "--json",
+        "--diagnose",
+        "--timeout-ms",
+        "1000",
+    ]);
+    let fleet_out = wait_child_output_bounded(fleet_cmd, Duration::from_secs(5));
+    assert!(
+        fleet_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&fleet_out.stderr)
+    );
+    let fleet_val: serde_json::Value =
+        serde_json::from_slice(&fleet_out.stdout).expect("parse fleet json value");
+    let fleet_schema_out = Command::new(fleet_bin())
+        .args(["--schema", "fleet"])
+        .output()
+        .expect("run --schema fleet");
+    assert!(fleet_schema_out.status.success());
+    let fleet_schema: serde_json::Value =
+        serde_json::from_slice(&fleet_schema_out.stdout).expect("parse fleet schema");
+    btop_model::validate_against_schema(&fleet_schema, &fleet_val)
+        .expect("fleet --json --diagnose must conform to --schema fleet");
+    btop_model::validate_against_schema(
+        &btop_model::build_json_schema(btop_model::SchemaMode::All),
+        &fleet_val,
+    )
+    .expect("fleet --json --diagnose must conform to --schema all");
+
+    let env: btop_model::JsonFleetEnvelope =
+        serde_json::from_value(fleet_val).expect("deserialize JsonFleetEnvelope");
+    assert_eq!(env.nodes.len(), 2);
+    assert_eq!(env.nodes[0].status, btop_model::NodeStatus::Online);
+    assert_eq!(env.nodes[1].status, btop_model::NodeStatus::Offline);
+    let diag = env.diagnostics.expect("diagnostics attached");
+    assert!(
+        diag.findings.iter().any(|f| f.code == "fleet_node_offline"),
+        "expected offline node diagnostic finding: {diag:?}"
+    );
+
+    // 4. `fleet --json` with no nodes configured returns exit code 2 and JsonErrorEnvelope.
+    let mut empty_cmd = Command::new(fleet_bin());
+    empty_cmd.args(["fleet", "--nodes", "", "--json"]);
+    let empty_out = wait_child_output_bounded(empty_cmd, Duration::from_secs(5));
+    assert_eq!(empty_out.status.code(), Some(2));
+    let err_val: serde_json::Value =
+        serde_json::from_slice(&empty_out.stderr).expect("parse json error stderr");
+    assert_eq!(err_val["error"]["code"], "cli_usage");
 }

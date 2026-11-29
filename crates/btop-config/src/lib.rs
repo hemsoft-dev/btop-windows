@@ -275,8 +275,147 @@ pub struct Config {
     pub graph_symbol_gpu: Option<GraphSymbol>,
     pub nvml_measure_pcie_speeds: bool,
     pub custom_gpu_names: [String; 6],
+    /// Comma-separated Tailscale Fleet Agent targets (`name[:port]`, default port `9127`).
+    pub fleet_nodes: String,
     /// Unknown or deferred upstream keys preserved verbatim when saving `btop.conf`.
     pub preserved_unknown: BTreeMap<String, String>,
+}
+
+/// Default TCP port for Tailscale Fleet Agent targets when omitted from `fleet_nodes`.
+pub const DEFAULT_FLEET_PORT: u16 = 9127;
+
+/// Parsed target entry from `fleet_nodes` or `fleet --nodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetNodeTarget {
+    /// Display name shown in Fleet View and JSON output.
+    pub name: String,
+    /// Hostname or IP literal used to dial the Agent (unbracketed for IPv6).
+    pub host: String,
+    /// TCP port (`1..=65535`, defaults to [`DEFAULT_FLEET_PORT`]).
+    pub port: u16,
+}
+
+impl FleetNodeTarget {
+    /// Returns the dial target formatted as `host:port` (or `[host]:port` for IPv6 literals).
+    pub fn socket_host_port(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Parses a comma-separated list of Fleet Agent targets (`host`, `host:port`, `[ipv6]`, or
+/// `[ipv6]:port`), defaulting omitted ports to [`DEFAULT_FLEET_PORT`] (`9127`) and deduplicating
+/// identical `(host, port)` pairs while preserving order.
+pub fn parse_fleet_nodes(raw: &str) -> Result<Vec<FleetNodeTarget>, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut targets = Vec::new();
+    let mut seen: Vec<(String, u16)> = Vec::new();
+
+    for segment in trimmed.split(',') {
+        let token = segment.trim();
+        if token.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                key: "fleet_nodes".to_owned(),
+                value: raw.to_owned(),
+            });
+        }
+        let target = parse_single_fleet_node(token)?;
+        let dedup_key = (target.host.to_ascii_lowercase(), target.port);
+        if !seen.contains(&dedup_key) {
+            seen.push(dedup_key);
+            targets.push(target);
+        }
+    }
+
+    Ok(targets)
+}
+
+fn parse_single_fleet_node(token: &str) -> Result<FleetNodeTarget, ConfigError> {
+    let invalid = || ConfigError::InvalidValue {
+        key: "fleet_nodes".to_owned(),
+        value: token.to_owned(),
+    };
+
+    if token.contains("://")
+        || token.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return Err(invalid());
+    }
+
+    let (host, port, is_ipv6) = if let Some(rest) = token.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return Err(invalid());
+        };
+        let ip: std::net::Ipv6Addr = addr.parse().map_err(|_| invalid())?;
+        let port = if after.is_empty() {
+            DEFAULT_FLEET_PORT
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            parse_fleet_port(port_str).ok_or_else(invalid)?
+        } else {
+            return Err(invalid());
+        };
+        (ip.to_string(), port, true)
+    } else if let Some((host_part, port_part)) = token.split_once(':') {
+        // Reject unbracketed IPv6 literals (multiple colons) to avoid host/port ambiguity.
+        if port_part.contains(':') || !is_valid_fleet_host(host_part) {
+            return Err(invalid());
+        }
+        let port = parse_fleet_port(port_part).ok_or_else(invalid)?;
+        (host_part.to_owned(), port, false)
+    } else {
+        if !is_valid_fleet_host(token) {
+            return Err(invalid());
+        }
+        (token.to_owned(), DEFAULT_FLEET_PORT, false)
+    };
+
+    let name = if port == DEFAULT_FLEET_PORT {
+        host.clone()
+    } else if is_ipv6 {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    Ok(FleetNodeTarget { name, host, port })
+}
+
+fn parse_fleet_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = raw.parse().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn is_valid_fleet_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 impl Default for Config {
@@ -333,6 +472,7 @@ impl Default for Config {
             graph_symbol_gpu: None,
             nvml_measure_pcie_speeds: true,
             custom_gpu_names: std::array::from_fn(|_| String::new()),
+            fleet_nodes: String::new(),
             preserved_unknown: BTreeMap::new(),
         }
     }
@@ -559,7 +699,9 @@ fn render_gpu_defaults(cfg: &Config) -> String {
             "custom_gpu_name2 = \"{gpu2}\"\n",
             "custom_gpu_name3 = \"{gpu3}\"\n",
             "custom_gpu_name4 = \"{gpu4}\"\n",
-            "custom_gpu_name5 = \"{gpu5}\"\n",
+            "custom_gpu_name5 = \"{gpu5}\"\n\n",
+            "#* Comma-separated Tailscale Fleet Agent hosts (optional :port, default 9127).\n",
+            "fleet_nodes = \"{fleet_nodes}\"\n",
         ),
         show_gpu_info = cfg.show_gpu_info.as_str(),
         gpu_mirror_graph = bool_title(cfg.gpu_mirror_graph),
@@ -571,6 +713,7 @@ fn render_gpu_defaults(cfg: &Config) -> String {
         gpu3 = sanitize_conf_str(&cfg.custom_gpu_names[3]),
         gpu4 = sanitize_conf_str(&cfg.custom_gpu_names[4]),
         gpu5 = sanitize_conf_str(&cfg.custom_gpu_names[5]),
+        fleet_nodes = sanitize_conf_str(&cfg.fleet_nodes),
     )
 }
 
@@ -639,6 +782,10 @@ fn apply_config_entry(cfg: &mut Config, key: &str, val: String) -> Result<(), Co
         "base_10_bitrate" => cfg.base_10_bitrate = parse_bool(key, &val)?,
         "cpu_util_mode" => cfg.cpu_util_mode = val,
         "freq_mode" => cfg.freq_mode = val,
+        "fleet_nodes" => {
+            parse_fleet_nodes(&val)?;
+            cfg.fleet_nodes = val;
+        }
         "graph_symbol" => cfg.graph_symbol = parse_graph_symbol(key, &val)?,
         "update_ms" => {
             let parsed: u32 = val.parse().map_err(|_| ConfigError::InvalidValue {
@@ -995,5 +1142,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_fleet_nodes_with_ports_ipv6_dedup_and_validation() {
+        assert!(parse_fleet_nodes("").expect("empty").is_empty());
+        assert!(parse_fleet_nodes("   ").expect("whitespace").is_empty());
+
+        let parsed = parse_fleet_nodes(
+            "home, mini.tailnet.ts.net:9200, air, MINI.TAILNET.TS.NET:9200, [fd7a:115c:a1e0::1]:9127, [fd7a:115c:a1e0::2]:9300, 100.64.0.10",
+        )
+        .expect("parse valid fleet_nodes");
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].name, "home");
+        assert_eq!(parsed[0].host, "home");
+        assert_eq!(parsed[0].port, DEFAULT_FLEET_PORT);
+        assert_eq!(parsed[0].socket_host_port(), "home:9127");
+
+        assert_eq!(parsed[1].name, "mini.tailnet.ts.net:9200");
+        assert_eq!(parsed[1].host, "mini.tailnet.ts.net");
+        assert_eq!(parsed[1].port, 9200);
+
+        assert_eq!(parsed[2].name, "air");
+        assert_eq!(parsed[2].port, DEFAULT_FLEET_PORT);
+
+        assert_eq!(parsed[3].name, "fd7a:115c:a1e0::1");
+        assert_eq!(parsed[3].host, "fd7a:115c:a1e0::1");
+        assert_eq!(parsed[3].port, DEFAULT_FLEET_PORT);
+        assert_eq!(parsed[3].socket_host_port(), "[fd7a:115c:a1e0::1]:9127");
+
+        assert_eq!(parsed[4].name, "[fd7a:115c:a1e0::2]:9300");
+        assert_eq!(parsed[4].port, 9300);
+
+        assert_eq!(parsed[5].name, "100.64.0.10");
+        assert_eq!(parsed[5].port, DEFAULT_FLEET_PORT);
+
+        for invalid in [
+            "home,,air",
+            "home,",
+            ",home",
+            "home:0",
+            "home:99999",
+            "home:abc",
+            ":9127",
+            "http://home:9127",
+            "home/v1/samples",
+            "user@home",
+            "fd7a:115c:a1e0::1",
+            "[::1]:0",
+            "[not-ipv6]:9127",
+            "-badhost",
+            "bad..host",
+        ] {
+            assert!(
+                parse_fleet_nodes(invalid).is_err(),
+                "expected invalid fleet_nodes '{invalid}' to fail"
+            );
+        }
+
+        let conf = Config::parse("fleet_nodes = \"home, mini:9200, air\"\n")
+            .expect("parse fleet_nodes in conf");
+        assert_eq!(conf.fleet_nodes, "home, mini:9200, air");
+        let rendered = conf.render_conf();
+        let reparsed = Config::parse(&rendered).expect("reparse rendered conf");
+        assert_eq!(reparsed.fleet_nodes, "home, mini:9200, air");
+        assert!(Config::parse("fleet_nodes = \"home:0\"\n").is_err());
     }
 }

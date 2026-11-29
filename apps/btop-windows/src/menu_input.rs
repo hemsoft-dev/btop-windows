@@ -18,6 +18,7 @@ use btop_ui::{
 pub enum LoopAction {
     None,
     Redraw,
+    EnterFleetView,
     Quit,
 }
 

@@ -1,6 +1,7 @@
 //! Runtime session loop shared by the `btop-windows` binary and integration tests.
 
 pub mod cli;
+pub mod fleet_tui;
 pub mod headless;
 mod menu_input;
 
@@ -307,7 +308,7 @@ const DEFAULT_TUI_SIZE: Size = Size {
 /// Runs the live terminal TUI loop backed by a waitable-timer [`Sampler`] and
 /// `ArcSwap<Snapshot>`, supporting `+`/`-` cadence control, `Ctrl+R` config reload, and
 /// clean exit on `q`/`Ctrl+C`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_tui_loop(
     source: Box<dyn SnapshotSource>,
     record_path: Option<&Path>,
@@ -400,6 +401,29 @@ pub fn run_tui_loop(
                     ) {
                         LoopAction::None => {}
                         LoopAction::Redraw => dirty = true,
+                        LoopAction::EnterFleetView => {
+                            if let Ok(parsed) = btop_config::parse_fleet_nodes(&config.fleet_nodes)
+                                && !parsed.is_empty()
+                            {
+                                let targets: Vec<btop_fleet::FleetNodeConfig> = parsed
+                                    .into_iter()
+                                    .map(|t| btop_fleet::FleetNodeConfig {
+                                        name: t.name,
+                                        host: t.host,
+                                        port: t.port,
+                                    })
+                                    .collect();
+                                let (fleet_frames, exit) = fleet_tui::run_embedded_fleet_view(
+                                    &mut guard, input, targets, &config, overrides, &mut size,
+                                )?;
+                                frames_rendered += fleet_frames;
+                                prev_grid = None;
+                                dirty = true;
+                                if exit == fleet_tui::FleetViewExit::QuitApp {
+                                    break;
+                                }
+                            }
+                        }
                         LoopAction::Quit => break,
                     }
                 }
@@ -746,6 +770,16 @@ fn handle_tui_mouse(
         sampler.set_services_active(should_poll_services(size, ui_state));
         return outcome;
     }
+    if ui_state.modal.is_none()
+        && mouse.kind == MouseKind::Down(MouseButton::Left)
+        && !config.fleet_nodes.trim().is_empty()
+        && prev_grid
+            .as_ref()
+            .and_then(|g| g.hit_map.hit_test(mouse.col, mouse.row))
+            == Some(&HitAction::ToggleFleetView)
+    {
+        return LoopAction::EnterFleetView;
+    }
     bool_to_loop_action(handle_mouse_event(
         mouse,
         size,
@@ -808,6 +842,9 @@ fn handle_unmodified_global_key(
     live_actions: Option<LiveActionHooks>,
     prev_grid: &mut Option<Grid>,
 ) -> LoopAction {
+    if code == KeyCode::Tab && !config.fleet_nodes.trim().is_empty() {
+        return LoopAction::EnterFleetView;
+    }
     if try_open_menu_shortcut(code, config, ui_state, prev_grid) {
         return LoopAction::Redraw;
     }
@@ -1076,7 +1113,9 @@ fn handle_mouse_event(
             *prev_grid = None;
             true
         }
-        HitAction::MenuItem(_)
+        HitAction::SelectFleetNode(_)
+        | HitAction::ToggleFleetView
+        | HitAction::MenuItem(_)
         | HitAction::MenuCategory(_)
         | HitAction::MenuClose
         | HitAction::MessageBoxButton(_) => false,

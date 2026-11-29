@@ -8,7 +8,8 @@ use crate::json_output::JSON_SCHEMA_VERSION;
 pub const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 /// Valid mode tokens accepted by `--schema [MODE]`.
-pub const VALID_SCHEMA_MODES: &[&str] = &["all", "snapshot", "summary", "diagnose", "error"];
+pub const VALID_SCHEMA_MODES: &[&str] =
+    &["all", "snapshot", "summary", "diagnose", "error", "fleet"];
 
 /// Output contract subset selectable via `btop --schema [MODE]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,10 +20,11 @@ pub enum SchemaMode {
     Summary,
     Diagnose,
     Error,
+    Fleet,
 }
 
 impl SchemaMode {
-    /// Parses a `--schema` mode string (`all`, `snapshot`, `summary`, `diagnose`, `error`).
+    /// Parses a `--schema` mode string (`all`, `snapshot`, `summary`, `diagnose`, `error`, `fleet`).
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "all" => Ok(Self::All),
@@ -30,6 +32,7 @@ impl SchemaMode {
             "summary" => Ok(Self::Summary),
             "diagnose" => Ok(Self::Diagnose),
             "error" => Ok(Self::Error),
+            "fleet" => Ok(Self::Fleet),
             other => Err(format!(
                 "unknown --schema mode '{other}': expected one of [{}]",
                 VALID_SCHEMA_MODES.join(", ")
@@ -44,6 +47,7 @@ impl SchemaMode {
             Self::Summary => "summary",
             Self::Diagnose => "diagnose",
             Self::Error => "error",
+            Self::Fleet => "fleet",
         }
     }
 }
@@ -54,11 +58,12 @@ pub fn build_json_schema(mode: SchemaMode) -> Value {
     let (title, description, root_body) = match mode {
         SchemaMode::All => (
             "btop-windows headless JSON contract (all modes)",
-            "Draft 2020-12 schema covering btop --json snapshot, --summary, --diagnose, and stderr error envelopes.",
+            "Draft 2020-12 schema covering btop --json snapshot, --summary, --diagnose, fleet --json, and stderr error envelopes.",
             json!({
                 "oneOf": [
                     { "$ref": "#/$defs/JsonSnapshotEnvelope" },
                     { "$ref": "#/$defs/JsonSummaryEnvelope" },
+                    { "$ref": "#/$defs/JsonFleetEnvelope" },
                     { "$ref": "#/$defs/DiagnosticsReport" },
                     { "$ref": "#/$defs/JsonErrorEnvelope" }
                 ]
@@ -83,6 +88,11 @@ pub fn build_json_schema(mode: SchemaMode) -> Value {
             "btop-windows JsonErrorEnvelope",
             "Structured error object emitted to stderr when `btop --json` fails.",
             json!({ "$ref": "#/$defs/JsonErrorEnvelope" }),
+        ),
+        SchemaMode::Fleet => (
+            "btop-windows JsonFleetEnvelope",
+            "Headless Tailscale Fleet status envelope emitted by `btop fleet --json` / `btop-fleet fleet --json`.",
+            json!({ "$ref": "#/$defs/JsonFleetEnvelope" }),
         ),
     };
 
@@ -167,11 +177,106 @@ fn data_state_schema(inner: &Value) -> Value {
 fn build_all_defs() -> Map<String, Value> {
     let mut defs = Map::new();
     insert_envelope_defs(&mut defs);
+    insert_fleet_defs(&mut defs);
     insert_core_telemetry_defs(&mut defs);
     insert_proc_and_service_defs(&mut defs);
     insert_summary_defs(&mut defs);
     insert_diagnostics_defs(&mut defs);
     defs
+}
+
+fn insert_fleet_defs(defs: &mut Map<String, Value>) {
+    defs.insert(
+        "DiskIoRate".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["read_bytes_per_sec", "write_bytes_per_sec"],
+            "additionalProperties": false,
+            "properties": {
+                "read_bytes_per_sec": { "type": "integer", "minimum": 0 },
+                "write_bytes_per_sec": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+
+    defs.insert(
+        "NetIoRate".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["rx_bytes_per_sec", "tx_bytes_per_sec"],
+            "additionalProperties": false,
+            "properties": {
+                "rx_bytes_per_sec": { "type": "integer", "minimum": 0 },
+                "tx_bytes_per_sec": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+
+    defs.insert(
+        "NodeSample".to_owned(),
+        json!({
+            "type": "object",
+            "required": [
+                "timestamp_ms", "cpu_busy_pct", "mem_used_bytes", "mem_total_bytes",
+                "disk_max_used_pct", "disk_io", "net_io", "uptime_secs"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "timestamp_ms": { "type": "integer", "minimum": 0 },
+                "cpu_busy_pct": data_state_schema(&json!({ "type": "number" })),
+                "mem_used_bytes": { "type": "integer", "minimum": 0 },
+                "mem_total_bytes": { "type": "integer", "minimum": 0 },
+                "disk_max_used_pct": data_state_schema(&json!({ "type": "number" })),
+                "disk_io": data_state_schema(&json!({ "$ref": "#/$defs/DiskIoRate" })),
+                "net_io": data_state_schema(&json!({ "$ref": "#/$defs/NetIoRate" })),
+                "uptime_secs": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+
+    defs.insert(
+        "FleetNodeSnapshot".to_owned(),
+        json!({
+            "type": "object",
+            "required": [
+                "name", "host", "port", "status", "compatibility", "sample_count"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "name": { "type": "string" },
+                "host": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "status": { "type": "string", "enum": ["online", "stale", "offline"] },
+                "compatibility": data_state_schema(&json!({ "type": "integer", "minimum": 0 })),
+                "schema_version": { "type": "integer", "minimum": 0 },
+                "agent_version": { "type": "string" },
+                "os": { "type": "string" },
+                "arch": { "type": "string" },
+                "interval_ms": { "type": "integer", "minimum": 0 },
+                "sample_age_ms": { "type": "integer", "minimum": 0 },
+                "last_seen_ms": { "type": "integer", "minimum": 0 },
+                "last_error": { "type": "string" },
+                "sample_count": { "type": "integer", "minimum": 0 },
+                "latest": { "$ref": "#/$defs/NodeSample" }
+            }
+        }),
+    );
+
+    defs.insert(
+        "JsonFleetEnvelope".to_owned(),
+        json!({
+            "type": "object",
+            "required": ["schema_version", "btop_version", "captured_at_ms", "nodes"],
+            "additionalProperties": false,
+            "properties": {
+                "schema_version": { "const": JSON_SCHEMA_VERSION },
+                "btop_version": { "type": "string" },
+                "captured_at_ms": { "type": "integer", "minimum": 0 },
+                "nodes": { "type": "array", "items": { "$ref": "#/$defs/FleetNodeSnapshot" } },
+                "diagnostics": { "$ref": "#/$defs/DiagnosticsReport" }
+            }
+        }),
+    );
 }
 
 fn insert_envelope_defs(defs: &mut Map<String, Value>) {
@@ -908,7 +1013,7 @@ fn insert_diagnostics_defs(defs: &mut Map<String, Value>) {
             "properties": {
                 "code": { "type": "string" },
                 "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
-                "category": { "type": "string", "enum": ["cpu", "memory", "gpu", "disk", "network", "process"] },
+                "category": { "type": "string", "enum": ["cpu", "memory", "gpu", "disk", "network", "process", "fleet"] },
                 "summary": { "type": "string" },
                 "evidence": { "$ref": "#/$defs/DiagnosticEvidence" }
             }
@@ -923,7 +1028,7 @@ fn insert_diagnostics_defs(defs: &mut Map<String, Value>) {
             "additionalProperties": false,
             "properties": {
                 "check": { "type": "string" },
-                "category": { "type": "string", "enum": ["cpu", "memory", "gpu", "disk", "network", "process"] },
+                "category": { "type": "string", "enum": ["cpu", "memory", "gpu", "disk", "network", "process", "fleet"] },
                 "reason": { "type": "string" }
             }
         }),
@@ -1253,5 +1358,53 @@ mod tests {
             validate_against_schema(&build_json_schema(SchemaMode::Error), &drifted).is_err(),
             "validator must reject undocumented properties"
         );
+    }
+
+    #[test]
+    fn schema_validates_fleet_envelope_with_diagnostics() {
+        let fleet_nodes = vec![crate::FleetNodeSnapshot {
+            name: "mini".to_owned(),
+            host: "mini".to_owned(),
+            port: crate::DEFAULT_FLEET_PORT,
+            status: crate::NodeStatus::Online,
+            compatibility: DataState::Available(crate::FLEET_SCHEMA_VERSION),
+            schema_version: Some(crate::FLEET_SCHEMA_VERSION),
+            agent_version: Some("0.3.0".to_owned()),
+            os: Some("linux".to_owned()),
+            arch: Some("x86_64".to_owned()),
+            interval_ms: Some(5_000),
+            sample_age_ms: Some(1_000),
+            last_seen_ms: Some(1_700_000_000_000),
+            last_error: None,
+            sample_count: 12,
+            latest: Some(crate::NodeSample {
+                timestamp_ms: 1_700_000_000_000,
+                cpu_busy_pct: DataState::Available(91.0),
+                mem_used_bytes: 16 * 1024 * 1024 * 1024,
+                mem_total_bytes: 32 * 1024 * 1024 * 1024,
+                disk_max_used_pct: DataState::Available(55.0),
+                disk_io: DataState::Available(crate::DiskIoRate {
+                    read_bytes_per_sec: 1024,
+                    write_bytes_per_sec: 2048,
+                }),
+                net_io: DataState::Available(crate::NetIoRate {
+                    rx_bytes_per_sec: 4096,
+                    tx_bytes_per_sec: 512,
+                }),
+                uptime_secs: 3600,
+            }),
+        }];
+        let fleet_diag = crate::diagnose_fleet(&fleet_nodes);
+        let fleet_env = crate::JsonFleetEnvelope::new(
+            "0.3.0",
+            1_700_000_000_500,
+            fleet_nodes,
+            Some(fleet_diag),
+        );
+        let fleet_val = serde_json::to_value(&fleet_env).expect("serialize fleet envelope");
+        validate_against_schema(&build_json_schema(SchemaMode::Fleet), &fleet_val)
+            .expect("fleet schema conformance");
+        validate_against_schema(&build_json_schema(SchemaMode::All), &fleet_val)
+            .expect("fleet in all schema");
     }
 }

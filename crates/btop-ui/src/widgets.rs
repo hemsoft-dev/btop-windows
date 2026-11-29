@@ -216,6 +216,199 @@ pub fn draw_graph_with_gradient(
     }
 }
 
+/// Draws a time-series graph with explicit gap support (`None` leaves blank cells instead of
+/// interpolating across sleep/offline periods or `WarmingUp`/`Unavailable` spans).
+///
+/// Unlike [`draw_graph_with_gradient`], `values` is mapped directly left-to-right across the
+/// graph's sub-columns (`rect.width * 2` for Braille, `rect.width` for Block/Tty), right-aligned
+/// when shorter than the available width. Any `Some(v)` draws at least a 1-dot baseline so active
+/// idle (`0%`) remains visually distinct from an offline/sleep gap (`None`).
+pub fn draw_gapped_graph_with_gradient(
+    grid: &mut Grid,
+    rect: Rect,
+    values: &[Option<f32>],
+    symbol: GraphSymbol,
+    stops: GradientStops,
+    theme: &ThemePalette,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+
+    match symbol {
+        GraphSymbol::Braille => draw_gapped_braille_graph(grid, rect, values, stops, theme),
+        GraphSymbol::Block => draw_gapped_block_graph(grid, rect, values, stops, theme),
+        GraphSymbol::Tty => draw_gapped_tty_graph(grid, rect, values, stops, theme),
+    }
+}
+
+fn draw_gapped_braille_graph(
+    grid: &mut Grid,
+    rect: Rect,
+    values: &[Option<f32>],
+    stops: GradientStops,
+    theme: &ThemePalette,
+) {
+    const LEFT_BITS: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
+    const RIGHT_BITS: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
+
+    let width = usize::from(rect.width);
+    let height = usize::from(rect.height);
+    let total_sub_cols = width * 2;
+    let total_sub_rows = height * 4;
+
+    let sample_at = |sub_col: usize| -> Option<f32> {
+        let from_right = total_sub_cols - 1 - sub_col;
+        if from_right < values.len() {
+            values[values.len() - 1 - from_right].map(|v| v.clamp(0.0, 100.0))
+        } else {
+            None
+        }
+    };
+
+    for col in 0..width {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let fill_left = sample_at(col * 2).map_or(0, |v| {
+            (((v / 100.0) * (total_sub_rows as f32)).round() as usize).max(1)
+        });
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let fill_right = sample_at(col * 2 + 1).map_or(0, |v| {
+            (((v / 100.0) * (total_sub_rows as f32)).round() as usize).max(1)
+        });
+
+        for row in 0..height {
+            let mut mask = 0u8;
+            for sub_r in 0..4 {
+                let global_r = row * 4 + sub_r;
+                if (total_sub_rows - 1 - global_r) < fill_left {
+                    mask |= LEFT_BITS[sub_r];
+                }
+                if (total_sub_rows - 1 - global_r) < fill_right {
+                    mask |= RIGHT_BITS[sub_r];
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let ch = char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ');
+            let fg = stops.sample(row_gradient_percent(row, height, false));
+            grid.set(
+                rect.x.saturating_add(u16::try_from(col).unwrap_or(0)),
+                rect.y.saturating_add(u16::try_from(row).unwrap_or(0)),
+                Cell {
+                    ch,
+                    fg,
+                    bg: theme.main_bg,
+                    bold: false,
+                    continuation: false,
+                },
+            );
+        }
+    }
+}
+
+fn draw_gapped_block_graph(
+    grid: &mut Grid,
+    rect: Rect,
+    values: &[Option<f32>],
+    stops: GradientStops,
+    theme: &ThemePalette,
+) {
+    let width = usize::from(rect.width);
+    let height = usize::from(rect.height);
+    let total_levels = height * 8;
+
+    for col in 0..width {
+        let from_right = width - 1 - col;
+        let val = if from_right < values.len() {
+            values[values.len() - 1 - from_right].map(|v| v.clamp(0.0, 100.0))
+        } else {
+            None
+        };
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let filled = val.map_or(0, |v| {
+            (((v / 100.0) * (total_levels as f32)).round() as usize).max(1)
+        });
+        for row in 0..height {
+            let row_from_bottom = height - 1 - row;
+            let part = filled.saturating_sub(row_from_bottom * 8).min(8);
+            let ch = BLOCK_UP[part];
+            if ch == ' ' {
+                continue;
+            }
+            let fg = stops.sample(row_gradient_percent(row, height, false));
+            grid.set(
+                rect.x.saturating_add(u16::try_from(col).unwrap_or(0)),
+                rect.y.saturating_add(u16::try_from(row).unwrap_or(0)),
+                Cell {
+                    ch,
+                    fg,
+                    bg: theme.main_bg,
+                    bold: false,
+                    continuation: false,
+                },
+            );
+        }
+    }
+}
+
+fn draw_gapped_tty_graph(
+    grid: &mut Grid,
+    rect: Rect,
+    values: &[Option<f32>],
+    stops: GradientStops,
+    theme: &ThemePalette,
+) {
+    let width = usize::from(rect.width);
+    let height = usize::from(rect.height);
+
+    for col in 0..width {
+        let from_right = width - 1 - col;
+        let val = if from_right < values.len() {
+            values[values.len() - 1 - from_right].map(|v| v.clamp(0.0, 100.0))
+        } else {
+            None
+        };
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let filled_rows = val.map_or(0, |v| {
+            (((v / 100.0) * (height as f32)).round() as usize).max(1)
+        });
+        for row in 0..height {
+            if (height - 1 - row) >= filled_rows {
+                continue;
+            }
+            let fg = stops.sample(row_gradient_percent(row, height, false));
+            grid.set(
+                rect.x.saturating_add(u16::try_from(col).unwrap_or(0)),
+                rect.y.saturating_add(u16::try_from(row).unwrap_or(0)),
+                Cell {
+                    ch: '#',
+                    fg,
+                    bg: theme.main_bg,
+                    bold: false,
+                    continuation: false,
+                },
+            );
+        }
+    }
+}
+
 fn draw_braille_graph(
     grid: &mut Grid,
     rect: Rect,

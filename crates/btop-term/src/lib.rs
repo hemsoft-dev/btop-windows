@@ -95,6 +95,8 @@ pub enum HitAction {
     ProcBeginFilter,
     SelectProcess(u32),
     SelectService(usize),
+    SelectFleetNode(usize),
+    ToggleFleetView,
     OpenMenu(String),
     MenuItem(usize),
     MenuCategory(usize),
