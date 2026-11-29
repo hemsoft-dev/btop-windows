@@ -353,7 +353,7 @@ impl FleetPoller {
     /// TCP connect handshake.
     pub fn stop_in_background(mut self) {
         self.signal_stop();
-        let handles: Vec<JoinHandle<()>> = self.workers.drain(..).collect();
+        let handles = std::mem::take(&mut self.workers);
         if handles.is_empty() {
             return;
         }
