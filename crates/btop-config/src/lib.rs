@@ -1146,8 +1146,8 @@ mod tests {
 
     #[test]
     fn parses_fleet_nodes_with_ports_ipv6_dedup_and_validation() {
-        assert!(parse_fleet_nodes("").expect("empty").is_empty());
-        assert!(parse_fleet_nodes("   ").expect("whitespace").is_empty());
+        assert_eq!(parse_fleet_nodes("").expect("empty").len(), 0);
+        assert_eq!(parse_fleet_nodes("   ").expect("whitespace").len(), 0);
 
         let parsed = parse_fleet_nodes(
             "home, mini.tailnet.ts.net:9200, air, MINI.TAILNET.TS.NET:9200, [fd7a:115c:a1e0::1]:9127, [fd7a:115c:a1e0::2]:9300, 100.64.0.10",
