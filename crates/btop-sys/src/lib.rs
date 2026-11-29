@@ -20,6 +20,7 @@ use core::mem::{offset_of, size_of};
 
 pub use disk::{
     RawDiskPerformance, RawFixedDrive, enumerate_fixed_drives, query_physical_drive_performance,
+    unix_statvfs_bytes,
 };
 pub use gpu::{
     GpuPdhMetrics, GpuPdhQuery, GpuPdhSample, MAX_GPUS, RawGpuAdapter,
@@ -32,7 +33,8 @@ pub use mem::{
     query_memory_status, query_pagefile_totals, query_performance_info,
 };
 pub use net::{
-    RawNetEntry, RawNetInterface, enumerate_hardware_interfaces, refresh_interface_entry,
+    LocalNetAddress, RawNetEntry, RawNetInterface, enumerate_hardware_interfaces,
+    enumerate_local_interface_addrs, refresh_interface_entry,
 };
 pub use nvml::{
     NVML_ERROR_NOT_SUPPORTED, NVML_SUCCESS, NvmlLibrary, NvmlPciInfo, RawNvmlDevice,

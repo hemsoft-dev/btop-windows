@@ -265,8 +265,12 @@ mod win {
     }
 }
 
-#[cfg(not(windows))]
-mod stub {
+#[cfg(unix)]
+mod unix_disk {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
     use super::{RawDiskPerformance, RawFixedDrive};
 
     pub fn enumerate_fixed_drives() -> Result<Vec<RawFixedDrive>, String> {
@@ -278,9 +282,57 @@ mod stub {
     ) -> Result<RawDiskPerformance, String> {
         Err("Windows disk I/O telemetry is only available on Windows".to_owned())
     }
+
+    /// Queries `(total_bytes, available_bytes)` for one already-filtered local Unix mount path
+    /// via POSIX `statvfs(2)`.
+    #[allow(clippy::useless_conversion)]
+    pub fn unix_statvfs_bytes(mount_path: &Path) -> Option<(u64, u64)> {
+        let c_path = CString::new(mount_path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `libc::statvfs` is a plain C struct populated by `libc::statvfs`.
+        let mut st: libc::statvfs = unsafe { core::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `st` is valid writable storage.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut st) } != 0 {
+            return None;
+        }
+        let unit = u64::from(st.f_frsize).max(u64::from(st.f_bsize));
+        if unit == 0 {
+            return None;
+        }
+        let total = u64::from(st.f_blocks).saturating_mul(unit);
+        let avail = u64::from(st.f_bavail).saturating_mul(unit);
+        Some((total, avail.min(total)))
+    }
 }
 
-#[cfg(not(windows))]
-pub use stub::{enumerate_fixed_drives, query_physical_drive_performance};
+#[cfg(all(not(windows), not(unix)))]
+mod stub {
+    use std::path::Path;
+
+    use super::{RawDiskPerformance, RawFixedDrive};
+
+    pub fn enumerate_fixed_drives() -> Result<Vec<RawFixedDrive>, String> {
+        Err("Windows disk telemetry is only available on Windows".to_owned())
+    }
+
+    pub fn query_physical_drive_performance(
+        _disk_number: u32,
+    ) -> Result<RawDiskPerformance, String> {
+        Err("Windows disk I/O telemetry is only available on Windows".to_owned())
+    }
+
+    pub fn unix_statvfs_bytes(_mount_path: &Path) -> Option<(u64, u64)> {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn unix_statvfs_bytes(_mount_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(all(not(windows), not(unix)))]
+pub use stub::{enumerate_fixed_drives, query_physical_drive_performance, unix_statvfs_bytes};
+#[cfg(unix)]
+pub use unix_disk::{enumerate_fixed_drives, query_physical_drive_performance, unix_statvfs_bytes};
 #[cfg(windows)]
 pub use win::{enumerate_fixed_drives, query_physical_drive_performance};
