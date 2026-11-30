@@ -56,7 +56,13 @@ cleanup() {
   fi
 }
 
-trap cleanup EXIT INT TERM
+on_signal() {
+  cleanup
+  exit 130
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in

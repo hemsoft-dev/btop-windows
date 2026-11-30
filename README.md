@@ -95,8 +95,10 @@ btop fleet --nodes home,mini,franzs-macbook-air
 btop-fleet fleet --nodes home,mini,franzs-macbook-air
 
 # 3. Emit headless Fleet JSON with deterministic diagnostics, or inspect the Fleet schema
-btop fleet --nodes home,mini,franzs-macbook-air --json --diagnose
-btop --schema fleet
+btop fleet --nodes home,mini,franzs-macbook-air --json --diagnose        # Windows 11 x64
+btop-fleet fleet --nodes home,mini,franzs-macbook-air --json --diagnose  # Linux / macOS
+btop --schema fleet                                                      # Windows 11 x64
+btop-fleet --schema fleet                                                # Linux / macOS
 ```
 
 See the [Tailscale Fleet setup guide](docs/fleet/README.md) for prebuilt `v0.3.0+` / source-build install steps, unprivileged user-login autostart templates (`systemd --user` on Ubuntu and Omarchy, `launchd` LaunchAgent on macOS, Windows user Scheduled Task), and the Tailscale-scoped Windows Defender Firewall inbound rule.

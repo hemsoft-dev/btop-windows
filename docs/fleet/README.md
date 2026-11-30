@@ -58,11 +58,14 @@ Copy [btop-fleet-agent.service](btop-fleet-agent.service) into your `systemd --u
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$unit_dir"
 tmp_unit="$(mktemp "${TMPDIR:-/tmp}/btop-fleet-agent.service.XXXXXX")"
-curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/btop-fleet-agent.service -o "$tmp_unit"
-mv -f "$tmp_unit" "$unit_dir/btop-fleet-agent.service"
-systemctl --user daemon-reload
-systemctl --user enable --now btop-fleet-agent.service
-systemctl --user status btop-fleet-agent.service
+if curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/btop-fleet-agent.service -o "$tmp_unit"; then
+  mv -f "$tmp_unit" "$unit_dir/btop-fleet-agent.service" &&
+  systemctl --user daemon-reload &&
+  systemctl --user enable --now btop-fleet-agent.service &&
+  systemctl --user status btop-fleet-agent.service
+else
+  rm -f "$tmp_unit"
+fi
 ```
 
 For headless servers that reboot without an interactive login session, enable user lingering once:
@@ -88,13 +91,16 @@ Download [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist
 mkdir -p ~/Library/LaunchAgents
 plist="$HOME/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist"
 tmp_plist="$(mktemp "${TMPDIR:-/tmp}/dev.hemsoft.btop-fleet-agent.plist.XXXXXX")"
-curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist -o "$tmp_plist"
-/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" "$tmp_plist"
-plutil -lint "$tmp_plist"
-mv -f "$tmp_plist" "$plist"
-launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$plist"
-launchctl print "gui/$(id -u)/dev.hemsoft.btop-fleet-agent"
+if curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist -o "$tmp_plist" &&
+   /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" "$tmp_plist" &&
+   plutil -lint "$tmp_plist"; then
+  mv -f "$tmp_plist" "$plist" &&
+  (launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true) &&
+  launchctl bootstrap "gui/$(id -u)" "$plist" &&
+  launchctl print "gui/$(id -u)/dev.hemsoft.btop-fleet-agent"
+else
+  rm -f "$tmp_plist"
+fi
 ```
 
 To remove the LaunchAgent later:

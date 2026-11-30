@@ -42,18 +42,50 @@ if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -match '[\\/:*?"<>|\r\
     throw "Invalid TaskName '$TaskName'."
 }
 
-function Get-UserFleetAgentProcesses {
+function Get-TaskRegisteredAgentSpec {
+    param($ScheduledTask)
+    if ($null -eq $ScheduledTask -or $null -eq $ScheduledTask.Actions) {
+        return $null
+    }
+    foreach ($act in $ScheduledTask.Actions) {
+        $argsText = [string]$act.Arguments
+        if ($argsText -match '^--headless\s+"([^"]+)"\s+(agent\s+.+)$') {
+            return @{
+                ExePath   = $Matches[1].Trim()
+                AgentArgs = $Matches[2].Trim()
+            }
+        }
+    }
+    return $null
+}
+
+function Get-TaskManagedAgentProcesses {
+    param($ScheduledTask)
+    $spec = Get-TaskRegisteredAgentSpec -ScheduledTask $ScheduledTask
+    if ($null -eq $spec) {
+        return ,@()
+    }
+    $exePattern = [regex]::Escape($spec.ExePath)
+    $argsPattern = [regex]::Escape($spec.AgentArgs)
+    $exactCmdPattern = "(?i)^`"?$exePattern`"?\s+$argsPattern\s*$"
+
     $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'btop.exe'" -ErrorAction SilentlyContinue
     $agentProcs = [System.Collections.Generic.List[object]]::new()
     foreach ($proc in $procs) {
+        $exe = [string]$proc.ExecutablePath
+        if (-not [string]::Equals($exe, $spec.ExePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
         $cmd = [string]$proc.CommandLine
-        # Match only the `btop[.exe] agent` subcommand (never `--filter agent`).
-        if ($cmd -notmatch '(?i)(?:^|[\\/"''\s])btop(?:\.exe)?["'']?\s+agent(?:\s|$)') {
+        if ($cmd -notmatch $exactCmdPattern) {
             continue
         }
         try {
             $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwner -ErrorAction Stop
-            if ($owner.ReturnValue -ne 0 -or -not [string]::Equals($owner.User, $env:USERNAME, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($owner.ReturnValue -ne 0 -or
+                -not [string]::Equals($owner.User, $env:USERNAME, [System.StringComparison]::OrdinalIgnoreCase) -or
+                (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN) -and
+                 -not [string]::Equals($owner.Domain, $env:USERDOMAIN, [System.StringComparison]::OrdinalIgnoreCase))) {
                 continue
             }
         } catch {
@@ -64,31 +96,41 @@ function Get-UserFleetAgentProcesses {
     return ,$agentProcs.ToArray()
 }
 
-function Stop-UserFleetAgentProcesses {
-    $procs = Get-UserFleetAgentProcesses
+function Stop-TaskManagedAgentProcesses {
+    param($ScheduledTask)
+    $procs = Get-TaskManagedAgentProcesses -ScheduledTask $ScheduledTask
     $stopped = 0
     foreach ($proc in $procs) {
-        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-        $stopped++
+        try {
+            $liveProc = [System.Diagnostics.Process]::GetProcessById([int]$proc.ProcessId)
+            # Guard against PID reuse by comparing CIM CreationDate against live StartTime.
+            if ($null -ne $proc.CreationDate) {
+                $delta = [Math]::Abs(($liveProc.StartTime - [datetime]$proc.CreationDate).TotalSeconds)
+                if ($delta -gt 2.0) {
+                    continue
+                }
+            }
+            $liveProc.Kill()
+            $stopped++
+        } catch {
+            continue
+        }
     }
     return $stopped
 }
 
 if ($Unregister) {
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    $stoppedCount = Stop-UserFleetAgentProcesses
     if ($null -eq $existing) {
         Write-Host "Scheduled Task '$TaskName' is not registered."
-        if ($stoppedCount -gt 0) {
-            Write-Host "Stopped $stoppedCount running btop.exe agent process(es)."
-        }
         return
     }
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $stoppedCount = Stop-TaskManagedAgentProcesses -ScheduledTask $existing
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     Write-Host "Unregistered Scheduled Task '$TaskName'."
     if ($stoppedCount -gt 0) {
-        Write-Host "Stopped $stoppedCount running btop.exe agent process(es)."
+        Write-Host "Stopped $stoppedCount task-managed btop.exe agent process(es)."
     }
     return
 }
@@ -121,7 +163,10 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartInterval (New-TimeSpan -Minutes 1)
 
 $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-$wasRunning = ($null -ne $existingTask -and $existingTask.State -eq 'Running') -or ((Get-UserFleetAgentProcesses).Count -gt 0)
+$wasRunning = ($null -ne $existingTask) -and (
+    ($existingTask.State -eq 'Running') -or
+    ((Get-TaskManagedAgentProcesses -ScheduledTask $existingTask).Count -gt 0)
+)
 
 Register-ScheduledTask `
     -TaskName $TaskName `
@@ -135,12 +180,12 @@ Register-ScheduledTask `
 Write-Host "Registered user Scheduled Task '$TaskName' for $userId ($resolvedBtop, TCP port $Port)."
 
 if ($StartNow) {
-    if ($wasRunning) {
+    if ($null -ne $existingTask) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    }
-    $stoppedCount = Stop-UserFleetAgentProcesses
-    if ($stoppedCount -gt 0) {
-        Start-Sleep -Milliseconds 300
+        $stoppedCount = Stop-TaskManagedAgentProcesses -ScheduledTask $existingTask
+        if ($stoppedCount -gt 0) {
+            Start-Sleep -Milliseconds 300
+        }
     }
     Start-ScheduledTask -TaskName $TaskName
     Write-Host "Started Scheduled Task '$TaskName' with updated settings."
