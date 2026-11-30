@@ -30,7 +30,7 @@ Open **Windows Terminal** and run `btop`. To uninstall later:
 
 ### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
 
-Install `btop-fleet` into `~/.local/bin` (and bundled license/docs/themes into `~/.local/share/btop-fleet`) with mandatory SHA-256 verification and no `sudo` (prebuilt Unix release archives start at `v0.3.0` on [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases)):
+Install the self-contained `btop-fleet` binary (with all 10 bundled themes compiled in) into `~/.local/bin` with mandatory SHA-256 verification and no `sudo` (prebuilt Unix release archives start at `v0.3.0` on [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh

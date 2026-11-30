@@ -16,14 +16,20 @@ From `v0.3.0+` on GitHub Releases:
 irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 | iex
 ```
 
-To install from `main` before `v0.3.0` is tagged (requires Rust), build `btop.exe` and copy it into `%LOCALAPPDATA%\Programs\btop\btop.exe` (or pass `-BtopPath` to `register-windows-agent-task.ps1`):
+To install from `main` before `v0.3.0` is tagged (requires Rust), build `btop.exe`, copy it into `%LOCALAPPDATA%\Programs\btop\btop.exe`, and add that directory to your User `PATH`:
 
 ```powershell
 git clone https://github.com/hemsoft-dev/btop-windows.git
 cd btop-windows
 cargo build --release -p btop-windows
-New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Programs\btop" -Force | Out-Null
-Copy-Item .\target\release\btop.exe "$env:LOCALAPPDATA\Programs\btop\btop.exe"
+$installDir = "$env:LOCALAPPDATA\Programs\btop"
+New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+Copy-Item .\target\release\btop.exe (Join-Path $installDir 'btop.exe')
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (-not (($userPath -split ';') -contains $installDir)) {
+  [Environment]::SetEnvironmentVariable('Path', "$userPath;$installDir".TrimStart(';'), 'User')
+}
+$env:Path = "$installDir;$env:Path"
 ```
 
 ### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
@@ -46,12 +52,13 @@ Both release installers verify the archive against `SHA256SUMS.txt` before extra
 
 ### Linux (Ubuntu and Arch/Omarchy, `systemd --user`)
 
-Copy [btop-fleet-agent.service](btop-fleet-agent.service) into `~/.config/systemd/user/` and enable it without `sudo`:
+Copy [btop-fleet-agent.service](btop-fleet-agent.service) into your `systemd --user` unit directory (`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`) and enable it without `sudo`:
 
 ```sh
-mkdir -p ~/.config/systemd/user
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+mkdir -p "$unit_dir"
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/btop-fleet-agent.service \
-  -o ~/.config/systemd/user/btop-fleet-agent.service
+  -o "$unit_dir/btop-fleet-agent.service"
 systemctl --user daemon-reload
 systemctl --user enable --now btop-fleet-agent.service
 systemctl --user status btop-fleet-agent.service
@@ -66,8 +73,9 @@ loginctl enable-linger "$USER"
 To remove the user service later:
 
 ```sh
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 systemctl --user disable --now btop-fleet-agent.service
-rm -f ~/.config/systemd/user/btop-fleet-agent.service
+rm -f "$unit_dir/btop-fleet-agent.service"
 systemctl --user daemon-reload
 ```
 

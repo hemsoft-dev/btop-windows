@@ -1,8 +1,9 @@
 #!/usr/bin/env sh
 set -eu
 
-# Installs or uninstalls btop-fleet (Linux x64/ARM64 static musl, macOS ARM64)
-# from GitHub Releases with mandatory SHA-256 verification.
+# Installs or uninstalls the self-contained btop-fleet binary (Linux x64/ARM64
+# static musl, Apple Silicon macOS arm64) from GitHub Releases with mandatory
+# SHA-256 verification. All 10 bundled themes are compiled into btop-fleet.
 #
 # Examples:
 #   curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh
@@ -30,7 +31,7 @@ Options:
   --install-dir <dir>      Target binary directory (default: ~/.local/bin)
   --local-archive <path>   Install from a local .tar.gz archive (requires --checksum-file)
   --checksum-file <path>   Path to local SHA256SUMS.txt (requires --local-archive)
-  --uninstall              Remove installed btop-fleet binary and bundled data (preserves config)
+  --uninstall              Remove installed btop-fleet binary (preserves user config and themes)
   -h, --help               Show this help message
 EOF
 }
@@ -99,116 +100,26 @@ if [ -z "${INSTALL_DIR}" ]; then
   INSTALL_DIR="${HOME}/.local/bin"
 fi
 
-normalize_dir() {
-  d="$1"
-  while [ "${#d}" -gt 1 ] && [ "${d%/}" != "${d}" ]; do
-    d="${d%/}"
-  done
-  printf '%s' "${d}"
-}
-
-resolve_physical_path() {
-  p="$(normalize_dir "$1")"
-  suffix=""
-  while [ ! -d "${p}" ]; do
-    base="$(basename -- "${p}")"
-    parent="$(dirname -- "${p}")"
-    if [ "${parent}" = "${p}" ]; then
-      break
-    fi
-    if [ -n "${suffix}" ]; then
-      suffix="${base}/${suffix}"
-    else
-      suffix="${base}"
-    fi
-    p="${parent}"
-  done
-  if [ -d "${p}" ]; then
-    phys="$(cd -P -- "${p}" && pwd -P)"
-    if [ -n "${suffix}" ]; then
-      printf '%s/%s' "${phys%/}" "${suffix}"
-    else
-      printf '%s' "${phys}"
-    fi
-  else
-    printf '%s' "$1"
-  fi
-}
-
-case "${XDG_DATA_HOME:-}" in
-  /*) DATA_DIR="$(normalize_dir "${XDG_DATA_HOME}")/${BIN_NAME}" ;;
-  *)  DATA_DIR="$(normalize_dir "${HOME}")/.local/share/${BIN_NAME}" ;;
-esac
-
 case "${XDG_CONFIG_HOME:-}" in
-  /*) CONFIG_DIR="$(normalize_dir "${XDG_CONFIG_HOME}")/${BIN_NAME}" ;;
-  *)  CONFIG_DIR="$(normalize_dir "${HOME}")/.config/${BIN_NAME}" ;;
+  /*) CONFIG_DIR="${XDG_CONFIG_HOME%/}/${BIN_NAME}" ;;
+  *)  CONFIG_DIR="${HOME%/}/.config/${BIN_NAME}" ;;
 esac
-
-DATA_DIR="$(normalize_dir "${DATA_DIR}")"
-CONFIG_DIR="$(normalize_dir "${CONFIG_DIR}")"
-PHYS_DATA_DIR="$(resolve_physical_path "${DATA_DIR}")"
-PHYS_CONFIG_DIR="$(resolve_physical_path "${CONFIG_DIR}")"
-PHYS_DATA_THEMES="$(resolve_physical_path "${DATA_DIR}/themes")"
-PHYS_CONFIG_THEMES="$(resolve_physical_path "${CONFIG_DIR}/themes")"
 
 if [ "${UNINSTALL}" -eq 1 ]; then
   if [ -n "${VERSION}" ] || [ -n "${LOCAL_ARCHIVE}" ] || [ -n "${CHECKSUM_FILE}" ]; then
     die_usage "--uninstall cannot be combined with --version, --local-archive, or --checksum-file"
   fi
 
-  removed=0
-  bin_path="${INSTALL_DIR}/${BIN_NAME}"
+  bin_path="${INSTALL_DIR%/}/${BIN_NAME}"
+  if [ -d "${bin_path}" ]; then
+    die "refusing to remove directory at ${bin_path}"
+  fi
   if [ -f "${bin_path}" ] || [ -L "${bin_path}" ]; then
     rm -f -- "${bin_path}"
     printf 'Removed %s\n' "${bin_path}"
-    removed=1
-  fi
-
-  if [ -d "${DATA_DIR}" ]; then
-    # Remove only installer-owned files so user config and custom themes are preserved
-    # even if XDG_DATA_HOME and XDG_CONFIG_HOME resolve to the same directory.
-    for doc in LICENSE NOTICE README.md; do
-      if [ -f "${DATA_DIR}/${doc}" ] && [ ! -L "${DATA_DIR}/${doc}" ]; then
-        rm -f -- "${DATA_DIR}/${doc}"
-        removed=1
-      fi
-    done
-
-    if [ "${PHYS_DATA_DIR}" != "${PHYS_CONFIG_DIR}" ] \
-      && [ "${PHYS_DATA_THEMES}" != "${PHYS_CONFIG_THEMES}" ] \
-      && [ -d "${DATA_DIR}/themes" ] \
-      && [ ! -L "${DATA_DIR}/themes" ]; then
-      for bundled in \
-        adwaita-dark.theme \
-        dracula.theme \
-        everforest-dark-medium.theme \
-        gruvbox_dark_v2.theme \
-        kanagawa-wave.theme \
-        monokai.theme \
-        nord.theme \
-        onedark.theme \
-        solarized_dark.theme \
-        tokyo-night.theme; do
-        if [ -f "${DATA_DIR}/themes/${bundled}" ] && [ ! -L "${DATA_DIR}/themes/${bundled}" ]; then
-          rm -f -- "${DATA_DIR}/themes/${bundled}"
-          removed=1
-        fi
-      done
-      rmdir -- "${DATA_DIR}/themes" 2>/dev/null || true
-    fi
-
-    if [ "${PHYS_DATA_DIR}" != "${PHYS_CONFIG_DIR}" ]; then
-      if rmdir -- "${DATA_DIR}" 2>/dev/null; then
-        printf 'Removed %s\n' "${DATA_DIR}"
-      fi
-    fi
-  fi
-
-  if [ "${removed}" -eq 0 ]; then
-    printf 'btop-fleet was not installed in %s or %s.\n' "${INSTALL_DIR}" "${DATA_DIR}"
-  else
     printf 'btop-fleet uninstalled. User config (if any) was preserved at %s\n' "${CONFIG_DIR}"
+  else
+    printf 'btop-fleet was not installed at %s.\n' "${bin_path}"
   fi
   exit 0
 fi
@@ -419,7 +330,7 @@ else
 
   printf 'Downloading %s (%s)...\n' "${ARCHIVE_NAME}" "${TAG}"
   if ! download_file "${BASE_URL}/${ARCHIVE_NAME}" "${ARCHIVE_PATH}"; then
-    die "failed to download ${ARCHIVE_NAME} for release ${TAG} (prebuilt Unix btop-fleet archives start at v0.3.0; build from source with 'cargo build --release -p btop-fleet-cli --bin btop-fleet' until v0.3.0 is tagged)"
+    die "failed to download ${ARCHIVE_NAME} for release ${TAG} (prebuilt Unix btop-fleet archives start at v0.3.0; build from source with 'cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli --root \"\$HOME/.local\"' until v0.3.0 is tagged)"
   fi
   download_file "${BASE_URL}/SHA256SUMS.txt" "${SUMS_PATH}"
 fi
@@ -458,45 +369,19 @@ if ! VERSION_OUT="$("${EXTRACTED_BIN}" --version)"; then
   die "extracted binary failed '--version' verification; existing installation was not modified"
 fi
 
-INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}"
+INSTALLED_BIN="${INSTALL_DIR%/}/${BIN_NAME}"
 if [ -d "${INSTALLED_BIN}" ]; then
   die "refusing to overwrite directory at ${INSTALLED_BIN}"
 fi
-if [ -e "${DATA_DIR}" ] && [ ! -d "${DATA_DIR}" ]; then
-  die "refusing to overwrite non-directory at ${DATA_DIR}"
-fi
 
 mkdir -p -- "${INSTALL_DIR}"
-STAGE_BIN="$(mktemp "${INSTALL_DIR}/.${BIN_NAME}.tmp.XXXXXX")"
+STAGE_BIN="$(mktemp "${INSTALL_DIR%/}/.${BIN_NAME}.tmp.XXXXXX")"
 cp -- "${EXTRACTED_BIN}" "${STAGE_BIN}"
 chmod 0755 "${STAGE_BIN}"
-
-# Populate bundled data before atomically swapping the binary so a data-dir failure
-# leaves any existing working installation untouched.
-mkdir -p -- "${DATA_DIR}"
-for doc in LICENSE NOTICE README.md; do
-  if [ -f "${EXTRACT_DIR}/${doc}" ] && [ ! -L "${EXTRACT_DIR}/${doc}" ]; then
-    cp -- "${EXTRACT_DIR}/${doc}" "${DATA_DIR}/${doc}"
-  fi
-done
-if [ "${PHYS_DATA_DIR}" != "${PHYS_CONFIG_DIR}" ] \
-  && [ "${PHYS_DATA_THEMES}" != "${PHYS_CONFIG_THEMES}" ] \
-  && [ -d "${EXTRACT_DIR}/themes" ] \
-  && [ ! -L "${EXTRACT_DIR}/themes" ] \
-  && [ ! -L "${DATA_DIR}/themes" ]; then
-  mkdir -p -- "${DATA_DIR}/themes"
-  for theme_file in "${EXTRACT_DIR}/themes/"*.theme; do
-    if [ -f "${theme_file}" ] && [ ! -L "${theme_file}" ]; then
-      cp -- "${theme_file}" "${DATA_DIR}/themes/"
-    fi
-  done
-fi
-
 mv -f -- "${STAGE_BIN}" "${INSTALLED_BIN}"
 STAGE_BIN=""
 
 printf 'Installed %s -> %s\n' "${VERSION_OUT}" "${INSTALLED_BIN}"
-printf 'Bundled license/docs/themes -> %s\n' "${DATA_DIR}"
 
 if ! path_contains_dir "${INSTALL_DIR}"; then
   printf '\nNote: %s is not currently in your PATH. Add it to your shell profile:\n' "${INSTALL_DIR}"
