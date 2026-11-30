@@ -14,11 +14,19 @@ irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 
 
 ### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
 
+Prebuilt Unix release archives for `install.sh` start with `v0.3.0`:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh
 ```
 
-Both installers verify the archive against `SHA256SUMS.txt` before extracting. Add `~/.local/bin` to your shell `PATH` on Unix if the installer prints a note.
+To install from source before `v0.3.0` is published on GitHub Releases (requires Rust):
+
+```sh
+cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli
+```
+
+Both installers verify the archive against `SHA256SUMS.txt` before extracting. Add `~/.local/bin` (or `~/.cargo/bin` for source builds) to your shell `PATH` on Unix if needed.
 
 ## 2. Enable unprivileged user-login autostart
 
@@ -51,16 +59,20 @@ systemctl --user daemon-reload
 
 ### Apple Silicon macOS (`launchd` user LaunchAgent)
 
-Render [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist) with your absolute `$HOME` path (`launchd` does not expand `~`) and bootstrap it into your user GUI domain:
+Download [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist), update the three paths with macOS `/usr/libexec/PlistBuddy` (`launchd` does not expand `~`, and `PlistBuddy` safely XML-escapes special characters such as `&` in `$HOME`), and bootstrap it into your user GUI domain:
 
 ```sh
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
-curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist \
-  | sed "s|__HOME__|${HOME}|g" \
-  > ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
-plutil -lint ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
-launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
+plist="$HOME/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist"
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist -o "$plist"
+/usr/libexec/PlistBuddy \
+  -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" \
+  -c "Set :StandardOutPath ${HOME}/Library/Logs/btop-fleet-agent.log" \
+  -c "Set :StandardErrorPath ${HOME}/Library/Logs/btop-fleet-agent.err.log" \
+  "$plist"
+plutil -lint "$plist"
+launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$plist"
 launchctl print "gui/$(id -u)/dev.hemsoft.btop-fleet-agent"
 ```
 
@@ -85,10 +97,10 @@ From a local clone, run `.\docs\fleet\register-windows-agent-task.ps1 -StartNow`
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/register-windows-agent-task.ps1))) -Unregister
 ```
 
-Normal Agent operation requires zero Administrator privileges. However, Windows Defender Firewall blocks unsolicited inbound TCP connections by default. Run this single command once in an **Administrator** PowerShell prompt to allow TCP port `9127` strictly from Tailscale IPv4 (`100.64.0.0/10`) and Tailscale IPv6 (`fd7a:115c:a1e0::/48`) peers:
+Normal Agent operation requires zero Administrator privileges. However, Windows Defender Firewall blocks unsolicited inbound TCP connections by default. Run this single command once in an **Administrator** PowerShell prompt to allow inbound TCP port `9127` strictly for `btop.exe` on the `Tailscale` adapter between Tailscale IPv4 (`100.64.0.0/10`) and Tailscale IPv6 (`fd7a:115c:a1e0::/48`) addresses (if elevating under a different Administrator account, replace `$env:LOCALAPPDATA\Programs\btop\btop.exe` with the full path printed by `register-windows-agent-task.ps1`):
 
 ```powershell
-New-NetFirewallRule -DisplayName "btop Fleet Agent (Tailscale)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9127 -RemoteAddress "100.64.0.0/10","fd7a:115c:a1e0::/48" -Profile Any
+New-NetFirewallRule -DisplayName "btop Fleet Agent (Tailscale)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9127 -Program "$env:LOCALAPPDATA\Programs\btop\btop.exe" -InterfaceAlias "Tailscale" -LocalAddress "100.64.0.0/10","fd7a:115c:a1e0::/48" -RemoteAddress "100.64.0.0/10","fd7a:115c:a1e0::/48" -Profile Any
 ```
 
 To remove the firewall rule later (Administrator PowerShell):

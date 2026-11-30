@@ -99,4 +99,4 @@ if ($StartNow) {
 
 Write-Host ''
 Write-Host 'If other Tailscale hosts cannot reach TCP port' $Port 'on Windows, run this once in an elevated PowerShell prompt:'
-Write-Host "  New-NetFirewallRule -DisplayName `"btop Fleet Agent (Tailscale)`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress `"100.64.0.0/10`",`"fd7a:115c:a1e0::/48`" -Profile Any"
+Write-Host "  New-NetFirewallRule -DisplayName `"btop Fleet Agent (Tailscale)`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Program `"$resolvedBtop`" -InterfaceAlias `"Tailscale`" -LocalAddress `"100.64.0.0/10`",`"fd7a:115c:a1e0::/48`" -RemoteAddress `"100.64.0.0/10`",`"fd7a:115c:a1e0::/48`" -Profile Any"

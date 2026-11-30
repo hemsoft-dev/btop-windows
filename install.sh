@@ -99,15 +99,26 @@ if [ -z "${INSTALL_DIR}" ]; then
   INSTALL_DIR="${HOME}/.local/bin"
 fi
 
+normalize_dir() {
+  d="$1"
+  while [ "${#d}" -gt 1 ] && [ "${d%/}" != "${d}" ]; do
+    d="${d%/}"
+  done
+  printf '%s' "${d}"
+}
+
 case "${XDG_DATA_HOME:-}" in
-  /*) DATA_DIR="${XDG_DATA_HOME}/${BIN_NAME}" ;;
-  *)  DATA_DIR="${HOME}/.local/share/${BIN_NAME}" ;;
+  /*) DATA_DIR="$(normalize_dir "${XDG_DATA_HOME}")/${BIN_NAME}" ;;
+  *)  DATA_DIR="$(normalize_dir "${HOME}")/.local/share/${BIN_NAME}" ;;
 esac
 
 case "${XDG_CONFIG_HOME:-}" in
-  /*) CONFIG_DIR="${XDG_CONFIG_HOME}/${BIN_NAME}" ;;
-  *)  CONFIG_DIR="${HOME}/.config/${BIN_NAME}" ;;
+  /*) CONFIG_DIR="$(normalize_dir "${XDG_CONFIG_HOME}")/${BIN_NAME}" ;;
+  *)  CONFIG_DIR="$(normalize_dir "${HOME}")/.config/${BIN_NAME}" ;;
 esac
+
+DATA_DIR="$(normalize_dir "${DATA_DIR}")"
+CONFIG_DIR="$(normalize_dir "${CONFIG_DIR}")"
 
 if [ "${UNINSTALL}" -eq 1 ]; then
   if [ -n "${VERSION}" ] || [ -n "${LOCAL_ARCHIVE}" ] || [ -n "${CHECKSUM_FILE}" ]; then
@@ -123,9 +134,40 @@ if [ "${UNINSTALL}" -eq 1 ]; then
   fi
 
   if [ -d "${DATA_DIR}" ]; then
-    rm -rf -- "${DATA_DIR}"
-    printf 'Removed %s\n' "${DATA_DIR}"
-    removed=1
+    # Remove only installer-owned files so user config and custom themes are preserved
+    # even if XDG_DATA_HOME and XDG_CONFIG_HOME resolve to the same directory.
+    for doc in LICENSE NOTICE README.md; do
+      if [ -f "${DATA_DIR}/${doc}" ] && [ ! -L "${DATA_DIR}/${doc}" ]; then
+        rm -f -- "${DATA_DIR}/${doc}"
+        removed=1
+      fi
+    done
+
+    if [ "${DATA_DIR}" != "${CONFIG_DIR}" ] && [ -d "${DATA_DIR}/themes" ] && [ ! -L "${DATA_DIR}/themes" ]; then
+      for bundled in \
+        adwaita-dark.theme \
+        dracula.theme \
+        everforest-dark-medium.theme \
+        gruvbox_dark_v2.theme \
+        kanagawa-wave.theme \
+        monokai.theme \
+        nord.theme \
+        onedark.theme \
+        solarized_dark.theme \
+        tokyo-night.theme; do
+        if [ -f "${DATA_DIR}/themes/${bundled}" ] && [ ! -L "${DATA_DIR}/themes/${bundled}" ]; then
+          rm -f -- "${DATA_DIR}/themes/${bundled}"
+          removed=1
+        fi
+      done
+      rmdir -- "${DATA_DIR}/themes" 2>/dev/null || true
+    fi
+
+    if [ "${DATA_DIR}" != "${CONFIG_DIR}" ]; then
+      if rmdir -- "${DATA_DIR}" 2>/dev/null; then
+        printf 'Removed %s\n' "${DATA_DIR}"
+      fi
+    fi
   fi
 
   if [ "${removed}" -eq 0 ]; then
@@ -313,13 +355,18 @@ require_cmd grep
 
 TARGET_SUFFIX="$(detect_target_suffix)"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/btop-fleet-install.XXXXXX")"
+chmod 0700 "${TMP_DIR}"
 
 if [ -n "${LOCAL_ARCHIVE}" ]; then
   [ -f "${LOCAL_ARCHIVE}" ] || die "local archive not found: ${LOCAL_ARCHIVE}"
   [ -f "${CHECKSUM_FILE}" ] || die "checksum file not found: ${CHECKSUM_FILE}"
-  ARCHIVE_PATH="${LOCAL_ARCHIVE}"
-  SUMS_PATH="${CHECKSUM_FILE}"
-  ARCHIVE_NAME="$(basename "${LOCAL_ARCHIVE}")"
+  ARCHIVE_NAME="$(basename -- "${LOCAL_ARCHIVE}")"
+  ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
+  SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
+  # Copy caller-supplied files into the private 0700 temp directory before hashing so
+  # another writer cannot mutate the archive between SHA-256 verification and extraction.
+  cp -- "${LOCAL_ARCHIVE}" "${ARCHIVE_PATH}"
+  cp -- "${CHECKSUM_FILE}" "${SUMS_PATH}"
   printf 'Using local archive %s (%s)\n' "${ARCHIVE_NAME}" "${TARGET_SUFFIX}"
 else
   if [ -n "${VERSION}" ]; then
@@ -336,7 +383,9 @@ else
   SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
 
   printf 'Downloading %s (%s)...\n' "${ARCHIVE_NAME}" "${TAG}"
-  download_file "${BASE_URL}/${ARCHIVE_NAME}" "${ARCHIVE_PATH}"
+  if ! download_file "${BASE_URL}/${ARCHIVE_NAME}" "${ARCHIVE_PATH}"; then
+    die "failed to download ${ARCHIVE_NAME} for release ${TAG} (prebuilt Unix btop-fleet archives start at v0.3.0; build from source with 'cargo build --release -p btop-fleet-cli --bin btop-fleet' until v0.3.0 is tagged)"
+  fi
   download_file "${BASE_URL}/SHA256SUMS.txt" "${SUMS_PATH}"
 fi
 
@@ -372,16 +421,23 @@ mkdir -p -- "${INSTALL_DIR}"
 STAGE_BIN="${INSTALL_DIR}/.${BIN_NAME}.tmp.$$"
 cp -- "${EXTRACTED_BIN}" "${STAGE_BIN}"
 chmod 0755 "${STAGE_BIN}"
+
+# Verify the staged binary executes cleanly on this host before replacing any existing install.
+if ! VERSION_OUT="$("${STAGE_BIN}" --version)"; then
+  die "staged binary failed '--version' verification; existing installation was not modified"
+fi
+
 mv -f -- "${STAGE_BIN}" "${INSTALL_DIR}/${BIN_NAME}"
 STAGE_BIN=""
 
-mkdir -p -- "${DATA_DIR}/themes"
+mkdir -p -- "${DATA_DIR}"
 for doc in LICENSE NOTICE README.md; do
   if [ -f "${EXTRACT_DIR}/${doc}" ] && [ ! -L "${EXTRACT_DIR}/${doc}" ]; then
     cp -- "${EXTRACT_DIR}/${doc}" "${DATA_DIR}/${doc}"
   fi
 done
-if [ -d "${EXTRACT_DIR}/themes" ] && [ ! -L "${EXTRACT_DIR}/themes" ]; then
+if [ "${DATA_DIR}" != "${CONFIG_DIR}" ] && [ -d "${EXTRACT_DIR}/themes" ] && [ ! -L "${EXTRACT_DIR}/themes" ]; then
+  mkdir -p -- "${DATA_DIR}/themes"
   for theme_file in "${EXTRACT_DIR}/themes/"*.theme; do
     if [ -f "${theme_file}" ] && [ ! -L "${theme_file}" ]; then
       cp -- "${theme_file}" "${DATA_DIR}/themes/"
@@ -390,7 +446,6 @@ if [ -d "${EXTRACT_DIR}/themes" ] && [ ! -L "${EXTRACT_DIR}/themes" ]; then
 fi
 
 INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}"
-VERSION_OUT="$("${INSTALLED_BIN}" --version)"
 printf 'Installed %s -> %s\n' "${VERSION_OUT}" "${INSTALLED_BIN}"
 printf 'Bundled license/docs/themes -> %s\n' "${DATA_DIR}"
 

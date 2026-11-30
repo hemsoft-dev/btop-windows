@@ -30,17 +30,23 @@ Open **Windows Terminal** and run `btop`. To uninstall later:
 
 ### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
 
-Install `btop-fleet` into `~/.local/bin` (and bundled license/docs/themes into `~/.local/share/btop-fleet`) with mandatory SHA-256 verification and no `sudo`:
+Install `btop-fleet` into `~/.local/bin` (and bundled license/docs/themes into `~/.local/share/btop-fleet`) with mandatory SHA-256 verification and no `sudo` (prebuilt Unix release archives start at `v0.3.0` on [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh
 ```
 
-To pin a release version or uninstall later (preserving `~/.config/btop-fleet`):
+To pin a `v0.3.0+` release tag or uninstall later (preserving `~/.config/btop-fleet`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --version v0.3.0
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --uninstall
+```
+
+Before `v0.3.0` is published on GitHub Releases, install directly from `main` with Cargo:
+
+```sh
+cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli
 ```
 
 <details>
@@ -258,7 +264,7 @@ All targets require a UTF-8, 24-bit TrueColor terminal supporting Unicode Braill
 ## Everyday keys and configuration
 
 - **Panels and presets.** `1`..`4` toggle CPU/MEM/NET/PROC, `5`..`0` toggle GPU boxes (Windows), `p`/`P` cycle layout presets, `d` toggles disks, `i` toggles Disk I/O mode, `Tab` toggles Fleet View when `fleet_nodes` is configured.
-- **Fleet View.** `Up`/`Down` or `k`/`j` (plus mouse click/scroll) select a Node, `PageUp`/`PageDown` and `Home`/`g` / `End`/`G` scroll the Node list, `Tab` or `Esc` returns to local view, `Ctrl+L` forces full redraw, `q` quits.
+- **Fleet View.** `Up`/`Down` or `k`/`j` (plus mouse click/scroll) select a Node, `PageUp`/`PageDown` and `Home`/`g` / `End`/`G` scroll the Node list, `Tab` or `Esc` returns to local view (when toggled from the local TUI), `Ctrl+L` forces full redraw, `q` quits.
 - **Processes and Services.** `e` tree view, `f` filter (`!` prefix for regex), `Enter` detail overlay, `u` pause, `F` follow, `t` graceful close (`SIGTERM` on Unix), `k` guarded terminate (`SIGKILL` on Unix), `N` priority class (Windows), `S` toggle Windows Services view (Windows).
 - **Menus and themes.** `Esc` / `m` Main menu, `o` / `F2` Options (live `color_theme` switcher), `h` / `F1` Help, `Ctrl+L` force full redraw, `Ctrl+R` reload config, `q` quit. Mouse click and scroll hit-testing works out of the box, with optional `vim_keys`.
 - **Config location.** Place `btop.conf` next to the binary for portable mode, or let `btop` / `btop-fleet` load and save `%APPDATA%\btop\btop.conf` (Windows) or `~/.config/btop-fleet/btop.conf` (`$XDG_CONFIG_HOME/btop-fleet/btop.conf` on Linux and macOS). Print a starter config with `btop --default-config`.

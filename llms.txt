@@ -8,8 +8,10 @@
   `irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 | iex`
 - Windows uninstall:
   `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1))) -Uninstall`
-- Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`, user-level `~/.local/bin`, no sudo, verifies SHA-256):
+- Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`, user-level `~/.local/bin`, no sudo, verifies SHA-256; prebuilt Unix archives start at `v0.3.0` on GitHub Releases):
   `curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh`
+- Unix source install before `v0.3.0` is tagged (requires Rust):
+  `cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli`
 - Unix uninstall (preserves `~/.config/btop-fleet`):
   `curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --uninstall`
 - Release archives + unified `SHA256SUMS.txt` at https://github.com/hemsoft-dev/btop-windows/releases:
