@@ -383,7 +383,26 @@ STAGE_BIN=""
 
 printf 'Installed %s -> %s\n' "${VERSION_OUT}" "${INSTALLED_BIN}"
 
+shell_single_quote() {
+  str="$1"
+  out=""
+  while :; do
+    case "${str}" in
+      *\'*)
+        out="${out}${str%%\'*}'\\''"
+        str="${str#*\'}"
+        ;;
+      *)
+        out="${out}${str}"
+        break
+        ;;
+    esac
+  done
+  printf "'%s'" "${out}"
+}
+
 if ! path_contains_dir "${INSTALL_DIR}"; then
+  quoted_install_dir="$(shell_single_quote "${INSTALL_DIR}")"
   printf '\nNote: %s is not currently in your PATH. Add it to your shell profile:\n' "${INSTALL_DIR}"
-  printf '  export PATH="%s:$PATH"\n' "${INSTALL_DIR}"
+  printf '  export PATH=%s:"$PATH"\n' "${quoted_install_dir}"
 fi

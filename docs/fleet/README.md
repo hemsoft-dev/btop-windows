@@ -57,8 +57,9 @@ Copy [btop-fleet-agent.service](btop-fleet-agent.service) into your `systemd --u
 ```sh
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$unit_dir"
-curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/btop-fleet-agent.service \
-  -o "$unit_dir/btop-fleet-agent.service"
+tmp_unit="$(mktemp "${TMPDIR:-/tmp}/btop-fleet-agent.service.XXXXXX")"
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/btop-fleet-agent.service -o "$tmp_unit"
+mv -f "$tmp_unit" "$unit_dir/btop-fleet-agent.service"
 systemctl --user daemon-reload
 systemctl --user enable --now btop-fleet-agent.service
 systemctl --user status btop-fleet-agent.service
@@ -86,9 +87,11 @@ Download [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist
 ```sh
 mkdir -p ~/Library/LaunchAgents
 plist="$HOME/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist"
-curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist -o "$plist"
-/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" "$plist"
-plutil -lint "$plist"
+tmp_plist="$(mktemp "${TMPDIR:-/tmp}/dev.hemsoft.btop-fleet-agent.plist.XXXXXX")"
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist -o "$tmp_plist"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" "$tmp_plist"
+plutil -lint "$tmp_plist"
+mv -f "$tmp_plist" "$plist"
 launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
 launchctl print "gui/$(id -u)/dev.hemsoft.btop-fleet-agent"
@@ -138,7 +141,7 @@ Add your tailnet hostnames (MagicDNS) or Tailscale IPs to `btop.conf`:
 fleet_nodes = "home,mini,air"
 ```
 
-Note: on Linux hosts whose `/etc/hosts` maps the bare local hostname to `127.0.1.1`, use the host's Tailscale IP (`100.x.y.z`) or MagicDNS FQDN (`mini.<tailnet>.ts.net`) when polling the local machine from itself.
+Note: on Linux hosts whose `/etc/hosts` maps the bare local hostname to `127.0.1.1`, use the host's Tailscale IP (`100.x.y.z`) or MagicDNS FQDN (`mini.<tailnet>.ts.net`) when polling the local machine from itself. Wrap IPv6 literals in brackets (for example `[fd7a:115c:a1e0::1]` or `[fd7a:115c:a1e0::1]:9127`); `agent` binds the host's Tailscale IPv4 address by default when both IPv4 and IPv6 are present unless `--bind '[fd7a:...]:9127'` is set.
 
 Open Fleet View directly or press `Tab` from the local TUI whenever `fleet_nodes` is configured:
 

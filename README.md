@@ -79,7 +79,7 @@ cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-c
 
 ## Tailscale Fleet View and Agent
 
-Monitor Windows, Ubuntu, Arch/Omarchy, and Apple Silicon macOS machines from one terminal over Tailscale with zero central hub, zero database, and zero root or Administrator privileges for normal operation.
+Monitor Windows, Ubuntu, Arch/Omarchy, and Apple Silicon macOS machines from one terminal over Tailscale with zero central hub, zero database, and zero root or Administrator privileges for normal operation. The `agent` and `fleet` subcommands ship starting in `v0.3.0` on [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases) (or when built from `main`; see the [Tailscale Fleet setup guide](docs/fleet/README.md) for pre-release source-build steps on Windows, Linux, and macOS).
 
 Each host runs a read-only `Agent` (`btop agent` on Windows or `btop-fleet agent` on Linux and macOS) bound strictly to its Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`, default TCP `9127`), keeping a rolling 10-minute `Ring` of compact `NodeSample` points in RAM. Any peer on the same tailnet pulls samples on demand through `Fleet View` or headless JSON. No process lists, usernames, command lines, or remote control actions ever cross the wire.
 
