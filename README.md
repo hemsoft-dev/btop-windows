@@ -43,10 +43,10 @@ curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/insta
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --uninstall
 ```
 
-Before `v0.3.0` is published on GitHub Releases, install directly from `main` with Cargo:
+Before `v0.3.0` is published on GitHub Releases, install directly into `~/.local/bin/btop-fleet` from `main` with Cargo:
 
 ```sh
-cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli
+cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli --root "$HOME/.local"
 ```
 
 <details>
@@ -99,7 +99,7 @@ btop fleet --nodes home,mini,franzs-macbook-air --json --diagnose
 btop --schema fleet
 ```
 
-See the [Tailscale Fleet setup guide](docs/fleet/README.md) for unprivileged user-login autostart templates (`systemd --user` on Ubuntu and Omarchy, `launchd` LaunchAgent on macOS, Windows user Scheduled Task) and the Tailscale-scoped Windows Defender Firewall inbound rule.
+See the [Tailscale Fleet setup guide](docs/fleet/README.md) for prebuilt `v0.3.0+` / source-build install steps, unprivileged user-login autostart templates (`systemd --user` on Ubuntu and Omarchy, `launchd` LaunchAgent on macOS, Windows user Scheduled Task), and the Tailscale-scoped Windows Defender Firewall inbound rule.
 
 ## Why btop-windows
 

@@ -107,6 +107,34 @@ normalize_dir() {
   printf '%s' "${d}"
 }
 
+resolve_physical_path() {
+  p="$(normalize_dir "$1")"
+  suffix=""
+  while [ ! -d "${p}" ]; do
+    base="$(basename -- "${p}")"
+    parent="$(dirname -- "${p}")"
+    if [ "${parent}" = "${p}" ]; then
+      break
+    fi
+    if [ -n "${suffix}" ]; then
+      suffix="${base}/${suffix}"
+    else
+      suffix="${base}"
+    fi
+    p="${parent}"
+  done
+  if [ -d "${p}" ]; then
+    phys="$(cd -P -- "${p}" && pwd -P)"
+    if [ -n "${suffix}" ]; then
+      printf '%s/%s' "${phys%/}" "${suffix}"
+    else
+      printf '%s' "${phys}"
+    fi
+  else
+    printf '%s' "$1"
+  fi
+}
+
 case "${XDG_DATA_HOME:-}" in
   /*) DATA_DIR="$(normalize_dir "${XDG_DATA_HOME}")/${BIN_NAME}" ;;
   *)  DATA_DIR="$(normalize_dir "${HOME}")/.local/share/${BIN_NAME}" ;;
@@ -119,6 +147,10 @@ esac
 
 DATA_DIR="$(normalize_dir "${DATA_DIR}")"
 CONFIG_DIR="$(normalize_dir "${CONFIG_DIR}")"
+PHYS_DATA_DIR="$(resolve_physical_path "${DATA_DIR}")"
+PHYS_CONFIG_DIR="$(resolve_physical_path "${CONFIG_DIR}")"
+PHYS_DATA_THEMES="$(resolve_physical_path "${DATA_DIR}/themes")"
+PHYS_CONFIG_THEMES="$(resolve_physical_path "${CONFIG_DIR}/themes")"
 
 if [ "${UNINSTALL}" -eq 1 ]; then
   if [ -n "${VERSION}" ] || [ -n "${LOCAL_ARCHIVE}" ] || [ -n "${CHECKSUM_FILE}" ]; then
@@ -143,7 +175,10 @@ if [ "${UNINSTALL}" -eq 1 ]; then
       fi
     done
 
-    if [ "${DATA_DIR}" != "${CONFIG_DIR}" ] && [ -d "${DATA_DIR}/themes" ] && [ ! -L "${DATA_DIR}/themes" ]; then
+    if [ "${PHYS_DATA_DIR}" != "${PHYS_CONFIG_DIR}" ] \
+      && [ "${PHYS_DATA_THEMES}" != "${PHYS_CONFIG_THEMES}" ] \
+      && [ -d "${DATA_DIR}/themes" ] \
+      && [ ! -L "${DATA_DIR}/themes" ]; then
       for bundled in \
         adwaita-dark.theme \
         dracula.theme \
@@ -163,7 +198,7 @@ if [ "${UNINSTALL}" -eq 1 ]; then
       rmdir -- "${DATA_DIR}/themes" 2>/dev/null || true
     fi
 
-    if [ "${DATA_DIR}" != "${CONFIG_DIR}" ]; then
+    if [ "${PHYS_DATA_DIR}" != "${PHYS_CONFIG_DIR}" ]; then
       if rmdir -- "${DATA_DIR}" 2>/dev/null; then
         printf 'Removed %s\n' "${DATA_DIR}"
       fi
@@ -417,26 +452,38 @@ if [ ! -f "${EXTRACTED_BIN}" ] || [ -L "${EXTRACTED_BIN}" ]; then
   die "archive did not contain expected regular file '${BIN_NAME}'"
 fi
 
+# Verify the extracted binary inside the private 0700 temp directory before writing to INSTALL_DIR.
+chmod 0755 "${EXTRACTED_BIN}"
+if ! VERSION_OUT="$("${EXTRACTED_BIN}" --version)"; then
+  die "extracted binary failed '--version' verification; existing installation was not modified"
+fi
+
+INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}"
+if [ -d "${INSTALLED_BIN}" ]; then
+  die "refusing to overwrite directory at ${INSTALLED_BIN}"
+fi
+if [ -e "${DATA_DIR}" ] && [ ! -d "${DATA_DIR}" ]; then
+  die "refusing to overwrite non-directory at ${DATA_DIR}"
+fi
+
 mkdir -p -- "${INSTALL_DIR}"
-STAGE_BIN="${INSTALL_DIR}/.${BIN_NAME}.tmp.$$"
+STAGE_BIN="$(mktemp "${INSTALL_DIR}/.${BIN_NAME}.tmp.XXXXXX")"
 cp -- "${EXTRACTED_BIN}" "${STAGE_BIN}"
 chmod 0755 "${STAGE_BIN}"
 
-# Verify the staged binary executes cleanly on this host before replacing any existing install.
-if ! VERSION_OUT="$("${STAGE_BIN}" --version)"; then
-  die "staged binary failed '--version' verification; existing installation was not modified"
-fi
-
-mv -f -- "${STAGE_BIN}" "${INSTALL_DIR}/${BIN_NAME}"
-STAGE_BIN=""
-
+# Populate bundled data before atomically swapping the binary so a data-dir failure
+# leaves any existing working installation untouched.
 mkdir -p -- "${DATA_DIR}"
 for doc in LICENSE NOTICE README.md; do
   if [ -f "${EXTRACT_DIR}/${doc}" ] && [ ! -L "${EXTRACT_DIR}/${doc}" ]; then
     cp -- "${EXTRACT_DIR}/${doc}" "${DATA_DIR}/${doc}"
   fi
 done
-if [ "${DATA_DIR}" != "${CONFIG_DIR}" ] && [ -d "${EXTRACT_DIR}/themes" ] && [ ! -L "${EXTRACT_DIR}/themes" ]; then
+if [ "${PHYS_DATA_DIR}" != "${PHYS_CONFIG_DIR}" ] \
+  && [ "${PHYS_DATA_THEMES}" != "${PHYS_CONFIG_THEMES}" ] \
+  && [ -d "${EXTRACT_DIR}/themes" ] \
+  && [ ! -L "${EXTRACT_DIR}/themes" ] \
+  && [ ! -L "${DATA_DIR}/themes" ]; then
   mkdir -p -- "${DATA_DIR}/themes"
   for theme_file in "${EXTRACT_DIR}/themes/"*.theme; do
     if [ -f "${theme_file}" ] && [ ! -L "${theme_file}" ]; then
@@ -445,7 +492,9 @@ if [ "${DATA_DIR}" != "${CONFIG_DIR}" ] && [ -d "${EXTRACT_DIR}/themes" ] && [ !
   done
 fi
 
-INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}"
+mv -f -- "${STAGE_BIN}" "${INSTALLED_BIN}"
+STAGE_BIN=""
+
 printf 'Installed %s -> %s\n' "${VERSION_OUT}" "${INSTALLED_BIN}"
 printf 'Bundled license/docs/themes -> %s\n' "${DATA_DIR}"
 

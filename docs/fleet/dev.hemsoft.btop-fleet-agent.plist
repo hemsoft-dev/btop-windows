@@ -18,9 +18,5 @@
   </dict>
   <key>ThrottleInterval</key>
   <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>__HOME__/Library/Logs/btop-fleet-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>__HOME__/Library/Logs/btop-fleet-agent.err.log</string>
 </dict>
 </plist>

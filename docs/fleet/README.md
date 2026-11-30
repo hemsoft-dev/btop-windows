@@ -6,27 +6,41 @@ Each host runs a tiny read-only `Agent` (`btop agent` on Windows or `btop-fleet 
 
 ## 1. Install the binary
 
+Prebuilt binaries with `agent` and `fleet` subcommands begin with `v0.3.0` on [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases) (`v0.2.0` predates Fleet mode).
+
 ### Windows 11 x64 (`btop.exe`)
+
+From `v0.3.0+` on GitHub Releases:
 
 ```powershell
 irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 | iex
 ```
 
+To install from `main` before `v0.3.0` is tagged (requires Rust), build `btop.exe` and copy it into `%LOCALAPPDATA%\Programs\btop\btop.exe` (or pass `-BtopPath` to `register-windows-agent-task.ps1`):
+
+```powershell
+git clone https://github.com/hemsoft-dev/btop-windows.git
+cd btop-windows
+cargo build --release -p btop-windows
+New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Programs\btop" -Force | Out-Null
+Copy-Item .\target\release\btop.exe "$env:LOCALAPPDATA\Programs\btop\btop.exe"
+```
+
 ### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
 
-Prebuilt Unix release archives for `install.sh` start with `v0.3.0`:
+From `v0.3.0+` on GitHub Releases:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh
 ```
 
-To install from source before `v0.3.0` is published on GitHub Releases (requires Rust):
+To install from `main` directly into `~/.local/bin/btop-fleet` before `v0.3.0` is tagged (requires Rust; matches the `~/.local/bin/btop-fleet` path used by the autostart templates below):
 
 ```sh
-cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli
+cargo install --git https://github.com/hemsoft-dev/btop-windows.git btop-fleet-cli --root "$HOME/.local"
 ```
 
-Both installers verify the archive against `SHA256SUMS.txt` before extracting. Add `~/.local/bin` (or `~/.cargo/bin` for source builds) to your shell `PATH` on Unix if needed.
+Both release installers verify the archive against `SHA256SUMS.txt` before extracting. Add `~/.local/bin` to your shell `PATH` on Unix if needed.
 
 ## 2. Enable unprivileged user-login autostart
 
@@ -59,17 +73,13 @@ systemctl --user daemon-reload
 
 ### Apple Silicon macOS (`launchd` user LaunchAgent)
 
-Download [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist), update the three paths with macOS `/usr/libexec/PlistBuddy` (`launchd` does not expand `~`, and `PlistBuddy` safely XML-escapes special characters such as `&` in `$HOME`), and bootstrap it into your user GUI domain:
+Download [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist), set the executable path with macOS `/usr/libexec/PlistBuddy` (`launchd` does not expand `~`, and `PlistBuddy` safely XML-escapes special characters such as `&` in `$HOME`), and bootstrap it into your user GUI domain (the template omits `StandardOutPath`/`StandardErrorPath` so disconnected Macs do not accumulate unbounded log files on disk):
 
 ```sh
-mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+mkdir -p ~/Library/LaunchAgents
 plist="$HOME/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist"
 curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist -o "$plist"
-/usr/libexec/PlistBuddy \
-  -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" \
-  -c "Set :StandardOutPath ${HOME}/Library/Logs/btop-fleet-agent.log" \
-  -c "Set :StandardErrorPath ${HOME}/Library/Logs/btop-fleet-agent.err.log" \
-  "$plist"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${HOME}/.local/bin/btop-fleet" "$plist"
 plutil -lint "$plist"
 launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
