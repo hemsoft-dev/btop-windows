@@ -1,4 +1,4 @@
-name: Release (Windows 11 x64)
+name: Release (4 targets)
 
 on:
   push:
@@ -9,21 +9,57 @@ on:
       tag:
         description: "Version label for dry-run packaging (does not publish a GitHub Release)"
         required: false
-        default: "v0.1.0-dry-run"
+        default: "v0.3.0-dry-run"
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
 
 jobs:
-  release-windows-x64:
+  resolve-tag:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.tag.outputs.release_tag }}
+    steps:
+      - name: Validate and export release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          else
+            tag="${DISPATCH_TAG:-v0.3.0-dry-run}"
+          fi
+          case "$tag" in
+            *$'\n'* | *$'\r'*)
+              echo "Invalid release tag: multiline values are forbidden." >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag format '$tag'. Expected pattern '^v[0-9A-Za-z._-]+$'." >&2
+            exit 1
+          fi
+          printf 'release_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $tag"
+
+  build-windows-x64:
     name: Build, audit PE imports, and package Windows 11 x64
+    needs: resolve-tag
     runs-on: windows-latest
-    permissions:
-      contents: write
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,26 +71,6 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Resolve release tag and archive names
-        shell: pwsh
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          DISPATCH_TAG: ${{ inputs.tag }}
-        run: |
-          $tag = if ($env:EVENT_NAME -eq 'push') { $env:REF_NAME } else { $env:DISPATCH_TAG }
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = 'v0.1.0-dry-run'
-          }
-          if ($tag -notmatch '^v[0-9A-Za-z._-]+$') {
-            throw "Invalid release tag format '$tag'. Expected pattern '^v[0-9A-Za-z._-]+$'."
-          }
-          $archiveName = "btop-windows-$tag-x86_64-windows.zip"
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ARCHIVE_NAME=$archiveName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Release tag: $tag"
-          Write-Host "Archive name: $archiveName"
 
       - name: Build static-CRT release binary (x86_64-pc-windows-msvc)
         shell: pwsh
@@ -69,16 +85,23 @@ jobs:
       - name: Smoke test release binary
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $exe = "target/x86_64-pc-windows-msvc/release/btop.exe"
           & $exe --version
           & $exe --help | Out-Null
           & $exe --default-config | Out-Null
+          & $exe --schema fleet | Out-Null
 
-      - name: Package portable zip archive and SHA256SUMS.txt
+      - name: Package portable zip archive and record SHA-256
+        id: package
         shell: pwsh
         run: |
-          $stage = Join-Path $PWD "dist/stage"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archiveName = "btop-windows-$env:RELEASE_TAG-x86_64-windows.zip"
           $dist = Join-Path $PWD "dist"
+          $stage = Join-Path $dist "stage"
           if (Test-Path -LiteralPath $dist) {
             Remove-Item -LiteralPath $dist -Recurse -Force
           }
@@ -90,22 +113,14 @@ jobs:
           Copy-Item -LiteralPath "README.md" -Destination $stage
           Copy-Item -Path "themes/*.theme" -Destination (Join-Path $stage "themes")
 
-          $archivePath = Join-Path $dist $env:ARCHIVE_NAME
+          $archivePath = Join-Path $dist $archiveName
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archivePath -CompressionLevel Optimal
-
-          $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $checksumLine = "$hash  $env:ARCHIVE_NAME"
-          $checksumPath = Join-Path $dist "SHA256SUMS.txt"
-          Set-Content -LiteralPath $checksumPath -Value $checksumLine -Encoding utf8NoBOM
-
           Write-Host "Packaged archive: $archivePath"
-          Write-Host "SHA256SUMS.txt: $checksumLine"
 
           # Verify extracted archive contains every expected release file.
           $verifyDir = Join-Path $dist "verify"
           Expand-Archive -LiteralPath $archivePath -DestinationPath $verifyDir -Force
-          $required = @("btop.exe", "LICENSE", "NOTICE", "README.md")
-          foreach ($item in $required) {
+          foreach ($item in @("btop.exe", "LICENSE", "NOTICE", "README.md")) {
             if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $item) -PathType Leaf)) {
               throw "Missing required release file in zip: $item"
             }
@@ -117,30 +132,237 @@ jobs:
           Write-Host "Verified extracted archive ($themeCount themes) and running extracted --version:"
           & (Join-Path $verifyDir "btop.exe") --version
 
-      - name: Upload release artifacts
+          $archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($archiveSha256 -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid SHA-256 digest: $archiveSha256"
+          }
+          Write-Host "SHA-256 ($archiveName): $archiveSha256"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "sha256=$archiveSha256`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Upload Windows archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: btop-windows-x86_64-windows
+          name: dist-x86_64-windows
+          path: dist/btop-windows-${{ needs.resolve-tag.outputs.release_tag }}-x86_64-windows.zip
+          overwrite: true
+          if-no-files-found: error
+
+  build-linux-x64:
+    name: Build, audit, and package Linux x64 musl
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static musl release binary (x86_64-unknown-linux-musl)
+        shell: bash
+        run: |
+          cargo build --release --locked -p btop-fleet-cli --bin btop-fleet --target x86_64-unknown-linux-musl
+
+      - name: Audit static linkage, smoke test, package, and hash
+        id: package
+        shell: bash
+        run: |
+          bash scripts/package-unix-release.sh x86_64-unknown-linux-musl x86_64-linux-musl "$RELEASE_TAG" linux
+
+      - name: Upload Linux x64 musl archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64-linux-musl
+          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-x86_64-linux-musl.tar.gz
+          overwrite: true
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build, audit, and package Linux ARM64 musl
+    needs: resolve-tag
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static musl release binary (aarch64-unknown-linux-musl)
+        shell: bash
+        run: |
+          cargo build --release --locked -p btop-fleet-cli --bin btop-fleet --target aarch64-unknown-linux-musl
+
+      - name: Audit static linkage, smoke test, package, and hash
+        id: package
+        shell: bash
+        run: |
+          bash scripts/package-unix-release.sh aarch64-unknown-linux-musl aarch64-linux-musl "$RELEASE_TAG" linux
+
+      - name: Upload Linux ARM64 musl archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-aarch64-linux-musl
+          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-linux-musl.tar.gz
+          overwrite: true
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build, audit, and package macOS ARM64
+    needs: resolve-tag
+    runs-on: macos-latest
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (aarch64-apple-darwin)
+        shell: bash
+        run: |
+          cargo build --release --locked -p btop-fleet-cli --bin btop-fleet --target aarch64-apple-darwin
+
+      - name: Audit Mach-O linkage, smoke test, package, and hash
+        id: package
+        shell: bash
+        run: |
+          bash scripts/package-unix-release.sh aarch64-apple-darwin aarch64-macos "$RELEASE_TAG" macos
+
+      - name: Upload macOS ARM64 archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-aarch64-macos
+          path: dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-macos.tar.gz
+          overwrite: true
+          if-no-files-found: error
+
+  publish-release:
+    name: Verify build digests, emit SHA256SUMS.txt, and publish GitHub Release
+    needs:
+      - resolve-tag
+      - build-windows-x64
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos-arm64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+      SHA_AARCH64_LINUX_MUSL: ${{ needs.build-linux-arm64.outputs.sha256 }}
+      SHA_AARCH64_MACOS: ${{ needs.build-macos-arm64.outputs.sha256 }}
+      SHA_X86_64_LINUX_MUSL: ${{ needs.build-linux-x64.outputs.sha256 }}
+      SHA_X86_64_WINDOWS: ${{ needs.build-windows-x64.outputs.sha256 }}
+    steps:
+      - name: Download all 4 target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify downloaded archives against build-job SHA-256 outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for digest in \
+            "$SHA_AARCH64_LINUX_MUSL" \
+            "$SHA_AARCH64_MACOS" \
+            "$SHA_X86_64_LINUX_MUSL" \
+            "$SHA_X86_64_WINDOWS"; do
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Missing or invalid build-job SHA-256 output: '$digest'" >&2
+              exit 1
+            fi
+          done
+
+          printf '%s  %s\n' \
+            "$SHA_AARCH64_LINUX_MUSL" "btop-fleet-${RELEASE_TAG}-aarch64-linux-musl.tar.gz" \
+            "$SHA_AARCH64_MACOS"      "btop-fleet-${RELEASE_TAG}-aarch64-macos.tar.gz" \
+            "$SHA_X86_64_LINUX_MUSL"  "btop-fleet-${RELEASE_TAG}-x86_64-linux-musl.tar.gz" \
+            "$SHA_X86_64_WINDOWS"     "btop-windows-${RELEASE_TAG}-x86_64-windows.zip" \
+            > dist/SHA256SUMS.txt
+
+          echo "Verified build-job SHA256SUMS.txt:"
+          cat dist/SHA256SUMS.txt
+
+          (
+            cd dist
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          line_count="$(wc -l < dist/SHA256SUMS.txt | tr -d '[:space:]')"
+          if [ "$line_count" -ne 4 ]; then
+            echo "Expected 4 entries in SHA256SUMS.txt, got ${line_count}" >&2
+            exit 1
+          fi
+
+      - name: Upload verified 4-target release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: btop-release-${{ needs.resolve-tag.outputs.release_tag }}
           path: |
-            dist/${{ env.ARCHIVE_NAME }}
+            dist/btop-windows-${{ needs.resolve-tag.outputs.release_tag }}-x86_64-windows.zip
+            dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-x86_64-linux-musl.tar.gz
+            dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-linux-musl.tar.gz
+            dist/btop-fleet-${{ needs.resolve-tag.outputs.release_tag }}-aarch64-macos.tar.gz
             dist/SHA256SUMS.txt
+          overwrite: true
           if-no-files-found: error
 
       - name: Publish GitHub Release (tagged pushes only)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          $ghArgs = @(
-            "release", "create", $env:RELEASE_TAG,
-            "dist/$env:ARCHIVE_NAME",
-            "dist/SHA256SUMS.txt",
-            "--verify-tag",
-            "--title", "btop-windows $env:RELEASE_TAG",
-            "--generate-notes"
+          set -euo pipefail
+          gh_args=(
+            release create "$RELEASE_TAG"
+            -R "$GITHUB_REPOSITORY"
+            "dist/btop-windows-${RELEASE_TAG}-x86_64-windows.zip"
+            "dist/btop-fleet-${RELEASE_TAG}-x86_64-linux-musl.tar.gz"
+            "dist/btop-fleet-${RELEASE_TAG}-aarch64-linux-musl.tar.gz"
+            "dist/btop-fleet-${RELEASE_TAG}-aarch64-macos.tar.gz"
+            "dist/SHA256SUMS.txt"
+            --verify-tag
+            --title "btop-windows ${RELEASE_TAG}"
+            --generate-notes
           )
-          if ($env:RELEASE_TAG -match '-') {
-            $ghArgs += "--prerelease"
-          }
-          gh @ghArgs
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            gh_args+=(--prerelease)
+          fi
+          gh "${gh_args[@]}"
