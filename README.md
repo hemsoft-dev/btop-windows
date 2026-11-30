@@ -3,16 +3,18 @@
 [![Release](https://img.shields.io/github/v/release/hemsoft-dev/btop-windows?sort=semver)](https://github.com/hemsoft-dev/btop-windows/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/hemsoft-dev/btop-windows/ci.yml?branch=main&label=CI)](https://github.com/hemsoft-dev/btop-windows/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/hemsoft-dev/btop-windows)](LICENSE)
-[![Platform](https://img.shields.io/badge/Windows_11-x64-0078D4)](AGENTS.md)
+[![Platforms](https://img.shields.io/badge/Windows_11_x64_%7C_Linux_musl_%7C_macOS_arm64-0078D4)](AGENTS.md)
 [![Kernel Drivers](https://img.shields.io/badge/kernel_drivers-0-2ea44f)](#why-btop-windows)
 
-**Zero kernel drivers. Zero `vc_redist`. One `4.0 MiB` static `btop.exe` for Windows 11.**
+**Zero kernel drivers. Zero `vc_redist`. Native Windows 11 x64 (`btop.exe`), static Linux musl and Apple Silicon macOS (`btop-fleet`), and read-only Tailscale Fleet View.**
 
-`btop-windows` is a native Windows 11 terminal resource monitor written in Rust. It brings modern [btop++](https://github.com/aristocratos/btop) (v1.4.8) panels, 24-bit TrueColor themes, and multi-GPU telemetry to Windows Terminal, together with Windows Services controls and a headless `--json` / `--diagnose` CLI built for scripts and AI agents.
+`btop-windows` is a terminal resource monitor written in Rust. On Windows 11 x64 it ships as a single static-CRT `btop.exe` with [btop++](https://github.com/aristocratos/btop) (v1.4.8) panels, 24-bit TrueColor themes, multi-GPU telemetry, Windows Services controls, and a headless `--json` / `--diagnose` CLI. On Linux x64/ARM64 (Ubuntu, Arch/Omarchy) and Apple Silicon macOS it ships as `btop-fleet`, sharing the same renderer, config, headless JSON CLI, and pull-based Tailscale Fleet monitoring.
 
 ![btop-windows running in Windows Terminal showing hybrid 8P+8E CPU, dual NVIDIA RTX 5090 and AMD Radeon GPU telemetry, memory, disks, network, and processes](docs/assets/btop-windows-hero.png)
 
 ## Quick install
+
+### Windows 11 x64 (`btop.exe`)
 
 Install `btop.exe` into `%LOCALAPPDATA%\Programs\btop`, verify its SHA-256 checksum, and add `btop` to your User `PATH` with no Administrator prompt and no Visual C++ Redistributable:
 
@@ -20,40 +22,86 @@ Install `btop.exe` into `%LOCALAPPDATA%\Programs\btop`, verify its SHA-256 check
 irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 | iex
 ```
 
-Then open **Windows Terminal** and run:
-
-```powershell
-btop
-```
-
-To uninstall later:
+Open **Windows Terminal** and run `btop`. To uninstall later:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1))) -Uninstall
 ```
 
-<details>
-<summary>Manual portable install</summary>
+### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
 
-1. Download `btop-windows-<tag>-x86_64-windows.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases).
-2. Verify the SHA-256 hash in PowerShell:
+Install `btop-fleet` into `~/.local/bin` (and bundled license/docs/themes into `~/.local/share/btop-fleet`) with mandatory SHA-256 verification and no `sudo`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh
+```
+
+To pin a release version or uninstall later (preserving `~/.config/btop-fleet`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --version v0.3.0
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --uninstall
+```
+
+<details>
+<summary>Manual archive install and SHA-256 verification</summary>
+
+1. Download your platform archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/hemsoft-dev/btop-windows/releases):
+   - Windows 11 x64: `btop-windows-<tag>-x86_64-windows.zip`
+   - Linux x64 static musl: `btop-fleet-<tag>-x86_64-linux-musl.tar.gz`
+   - Linux ARM64 static musl: `btop-fleet-<tag>-aarch64-linux-musl.tar.gz`
+   - Apple Silicon macOS: `btop-fleet-<tag>-aarch64-macos.tar.gz`
+2. Verify the SHA-256 checksum:
 
    ```powershell
+   # Windows PowerShell
    Get-FileHash .\btop-windows-<tag>-x86_64-windows.zip -Algorithm SHA256
    Get-Content .\SHA256SUMS.txt
    ```
 
-3. Extract anywhere (for example `C:\Tools\btop`) and run `C:\Tools\btop\btop.exe` in Windows Terminal, or add the folder to your User `PATH`.
+   ```sh
+   # Linux
+   sha256sum -c --ignore-missing SHA256SUMS.txt
+
+   # macOS
+   shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+   ```
+
+3. Extract and run `btop.exe` (Windows) or `btop-fleet` (Linux/macOS).
 
 </details>
+
+## Tailscale Fleet View and Agent
+
+Monitor Windows, Ubuntu, Arch/Omarchy, and Apple Silicon macOS machines from one terminal over Tailscale with zero central hub, zero database, and zero root or Administrator privileges for normal operation.
+
+Each host runs a read-only `Agent` (`btop agent` on Windows or `btop-fleet agent` on Linux and macOS) bound strictly to its Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`, default TCP `9127`), keeping a rolling 10-minute `Ring` of compact `NodeSample` points in RAM. Any peer on the same tailnet pulls samples on demand through `Fleet View` or headless JSON. No process lists, usernames, command lines, or remote control actions ever cross the wire.
+
+![Live multi-OS Fleet View across Windows 11 x64 (home), Ubuntu x64 (mini), and Apple Silicon macOS (franzs-macbook-air) over Tailscale](docs/assets/btop-fleet-view.png)
+
+```sh
+# 1. Start the read-only Agent on each Tailscale host (or enable user-login autostart)
+btop agent             # Windows 11 x64
+btop-fleet agent       # Linux / macOS
+
+# 2. Configure fleet_nodes in btop.conf, or pass --nodes directly
+btop fleet --nodes home,mini,franzs-macbook-air
+btop-fleet fleet --nodes home,mini,franzs-macbook-air
+
+# 3. Emit headless Fleet JSON with deterministic diagnostics, or inspect the Fleet schema
+btop fleet --nodes home,mini,franzs-macbook-air --json --diagnose
+btop --schema fleet
+```
+
+See the [Tailscale Fleet setup guide](docs/fleet/README.md) for unprivileged user-login autostart templates (`systemd --user` on Ubuntu and Omarchy, `launchd` LaunchAgent on macOS, Windows user Scheduled Task) and the Tailscale-scoped Windows Defender Firewall inbound rule.
 
 ## Why btop-windows
 
 - **Multi-GPU telemetry with zero kernel drivers.** Standard [btop4win](https://github.com/aristocratos/btop4win) has no GPU panels, and its LibreHardwareMonitor build loads `WinRing0`, which demands Administrator privileges and triggers Windows Defender and game anti-cheat (Vanguard, EAC). `btop-windows` renders dedicated multi-GPU boxes (`5`..`0`) across NVIDIA, AMD, and Intel using user-mode DXGI and WDDM PDH, plus automatic `System32\nvml.dll` enrichment on NVIDIA (temperature, watts, power limit, clocks, PCIe TX/RX, encoder/decoder) with no Admin prompt.
-- **Built for scripts and AI agents.** Run `btop --json` in any non-interactive shell or agent tool call to get single snapshots, rolled-up process trees, NDJSON streams, time-window `min`/`avg`/`p95`/`max` summaries (`--summary`), deterministic bottleneck diagnostics (`--diagnose`), and a Draft 2020-12 JSON Schema (`--schema`). Every subsystem returns an explicit `DataState` (`available`, `stale`, `warming_up`, `denied`, `unavailable`) instead of fabricating zeros when sensors or protected processes cannot be read.
+- **Built for scripts and AI agents.** Run `btop --json` (or `btop-fleet --json`) in any non-interactive shell or agent tool call to get single snapshots, rolled-up process trees, NDJSON streams, time-window `min`/`avg`/`p95`/`max` summaries (`--summary`), deterministic bottleneck diagnostics (`--diagnose`), live Fleet health (`fleet --json --diagnose`), and Draft 2020-12 JSON Schemas (`--schema`). Every subsystem returns an explicit `DataState` (`available`, `stale`, `warming_up`, `denied`, `unavailable`) instead of fabricating zeros when sensors or protected processes cannot be read.
 - **Real Windows 11 workflows.** Toggle into a live Windows Services (`S`) view with Start/Stop controls and PID-joined CPU and memory columns. See hybrid P-core and E-core labels (`GetSystemCpuSetInformation`) and Task Manager utility percentages. Terminate runaway processes safely with `CreateTime` PID-reuse verification and `IsProcessCritical` protection.
-- **One small, audited binary.** Written in Rust (`#![forbid(unsafe_code)]` on model, config, and UI), statically linked against the MSVC CRT (`+crt-static`), hardened with `LOAD_LIBRARY_SEARCH_SYSTEM32`, and verified in CI to import only 11 inbox Windows system DLLs. Release artifact size: `4.0 MiB` executable (`1.6 MiB` zip), with 10 Apache-2.0 TrueColor themes compiled directly into `btop.exe`.
-- **Deterministic record and replay.** Capture a live session with `btop --record trace.jsonl` and replay it in the TUI or through `--json --diagnose` on any machine with `btop --replay trace.jsonl`.
+- **Small, audited binaries.** Written in Rust (`#![forbid(unsafe_code)]` on `btop-model`, `btop-config`, `btop-ui`, and `btop-fleet`). Windows `btop.exe` links the MSVC CRT statically (`+crt-static`), locks DLL search to `LOAD_LIBRARY_SEARCH_SYSTEM32`, and imports only 11 inbox Windows system DLLs. Linux x64 and ARM64 `btop-fleet` binaries link static musl with zero `PT_INTERP` and zero `DT_NEEDED` shared libraries. macOS ARM64 links only Apple system libraries. All 10 Apache-2.0 TrueColor themes are compiled into each binary.
+- **Deterministic record and replay.** Capture a live session with `btop --record trace.jsonl` and replay it in the TUI or through `--json --diagnose` on any OS with `--replay trace.jsonl`.
 
 ## Screenshots
 
@@ -85,18 +133,20 @@ Browse all 10 embedded Apache-2.0 themes (plus custom `.theme` files) with insta
 | Windows Services view + PID join | **Yes (`S`)** | No | Separate tab, no inline CPU/Mem |
 | Guarded kill (`CreateTime` + critical check) | **Yes** | Basic | GUI only |
 | Headless `--json`, `--summary`, `--diagnose`, `--schema` | **Yes** | No | No |
+| Peer-to-peer Tailscale Fleet View (`fleet` / `agent`) | **Yes (Windows, Linux, macOS)** | No | No |
 | Deterministic `--record` / `--replay` | **Yes** | No | No |
-| Runtime dependencies | **0 (`+crt-static`, 11 inbox DLLs)** | External CRT/build | Inbox GUI |
+| Runtime dependencies | **0 (`+crt-static` / static musl)** | External CRT/build | Inbox GUI |
 | Upstream `btop++` v1.4.8 UX & themes | **Yes (10 embedded)** | Frozen at v1.0.5 | N/A |
 
 ### Honest trade-offs
 
-- **CPU die temperatures and motherboard fan RPMs.** Windows does not expose reliable Intel or AMD CPU die temperatures or motherboard fan sensors in user mode. Because `btop-windows` refuses to bundle `WinRing0`, CPU package temperature and motherboard fans report `unavailable` on most desktops until an optional external sensor bridge is added post-v1.
-- **Focused v1 platform target.** `btop4win` supports Windows 10, legacy `conhost.exe`, non-English locales, and >64 logical cores. `btop-windows` v1 targets English Windows 11 (23H2+) x64 in Windows Terminal so the codebase stays fast and small. See [AGENTS.md](AGENTS.md) for the full scope list.
+- **CPU die temperatures and motherboard fan RPMs on Windows.** Windows does not expose reliable Intel or AMD CPU die temperatures or motherboard fan sensors in user mode. Because `btop-windows` refuses to bundle `WinRing0`, CPU package temperature and motherboard fans report `unavailable` on most desktops.
+- **Scoped Unix local collectors.** On Linux and macOS, `btop-fleet` collects core CPU, memory, disk, network, and process telemetry via `sysinfo`. Bespoke Linux/macOS GPU, service-manager (`systemd`/`launchd`), and CPU thermal sensor bindings render cleanly as `unavailable` in v1.
+- **Focused platform targets.** Windows builds target English Windows 11 (23H2+) x64 in Windows Terminal; macOS builds target Apple Silicon (`aarch64-apple-darwin`); Linux builds target static musl x64 and ARM64. See [AGENTS.md](AGENTS.md) for the full scope list.
 
 ## Headless JSON CLI
 
-Run `btop --json` in PowerShell, CI pipelines, or AI agent tool calls to inspect live Windows 11 telemetry or replay recorded `.jsonl` traces without opening a TTY:
+Run `btop --json` (or `btop-fleet --json`) in PowerShell, Unix shells, CI pipelines, or AI agent tool calls to inspect live telemetry or replay recorded `.jsonl` traces without opening a TTY:
 
 ```powershell
 # Fast single snapshot of CPU, memory, and GPUs (default 500ms live delta warmup)
@@ -118,9 +168,12 @@ btop --json --sections cpu,mem,gpus --count 5 --interval-ms 500
 # Capture a 3-second spike summary (min/avg/p95/max + diagnostics)
 btop --json --summary --window-ms 3000 --interval-ms 500 --include-series --diagnose
 
-# Print the Draft 2020-12 JSON Schema (all, snapshot, summary, diagnose, error)
+# Poll live Tailscale Fleet nodes and run Fleet diagnostics
+btop fleet --nodes home,mini,franzs-macbook-air --json --diagnose
+
+# Print the Draft 2020-12 JSON Schema (all, snapshot, summary, diagnose, error, fleet)
 btop --schema
-btop --schema snapshot
+btop --schema fleet
 ```
 
 <details>
@@ -193,34 +246,34 @@ Exit codes in `--json` mode:
 
 ## Platform baseline
 
-| Area | Baseline |
-| --- | --- |
-| Operating system | English Windows 11 (23H2+) x64 (`x86_64-pc-windows-msvc`) |
-| Terminal | Windows Terminal (24-bit TrueColor, UTF-8, Cascadia Mono or Nerd Font for Braille/Block graphs) |
-| Runtime dependencies | Zero external runtimes (`+crt-static`, audited to 11 inbox Windows system DLLs only) |
-| Kernel drivers | Zero (user-mode Win32/NT APIs only; no WinRing0 or Defender friction) |
-| Privileges | Non-elevated by default; Administrator required only to Start/Stop Windows Services |
-| GPU telemetry | All hardware GPUs via DXGI + WDDM PDH, plus automatic `System32\nvml.dll` enrichment on NVIDIA GPUs |
+| Target | Binary | Linkage & dependencies | Local telemetry |
+| --- | --- | --- | --- |
+| Windows 11 (23H2+) x64 | `btop.exe` | `+crt-static`, 11 inbox Windows system DLLs, zero kernel drivers | Bespoke Win32/NT, DXGI + WDDM PDH, optional `System32\nvml.dll`, SCM Services |
+| Linux x64 (`x86_64-unknown-linux-musl`) | `btop-fleet` | Static musl, zero `PT_INTERP`, zero `DT_NEEDED` | Core CPU, RAM, disks, network, processes (`sysinfo`), guarded POSIX signals |
+| Linux ARM64 (`aarch64-unknown-linux-musl`) | `btop-fleet` | Static musl, zero `PT_INTERP`, zero `DT_NEEDED` | Core CPU, RAM, disks, network, processes (`sysinfo`), guarded POSIX signals |
+| Apple Silicon macOS (`aarch64-apple-darwin`) | `btop-fleet` | Mach-O arm64, Apple system libraries only | Core CPU, RAM, disks, network, processes (`sysinfo`), guarded POSIX signals |
+
+All targets require a UTF-8, 24-bit TrueColor terminal supporting Unicode Braille/Block glyphs (Windows Terminal on Windows; modern `crossterm`-compatible terminals on Linux and macOS).
 
 ## Everyday keys and configuration
 
-- **Panels and presets.** `1`..`4` toggle CPU/MEM/NET/PROC, `5`..`0` toggle GPU boxes, `p`/`P` cycle layout presets, `d` toggles disks, `i` toggles Disk I/O mode.
-- **Processes and Services.** `e` tree view, `f` filter (`!` prefix for regex), `Enter` detail overlay, `u` pause, `F` follow, `t` graceful close, `k` guarded terminate, `N` priority class, `S` toggle Windows Services view.
-- **Menus and themes.** `Esc` / `m` Main menu, `o` / `F2` Options (live `color_theme` switcher), `h` / `F1` Help, `Ctrl+L` force full redraw, `Ctrl+R` reload config, `q` quit. Full mouse click and scroll hit-testing works out of the box, with optional `vim_keys`.
-- **Config location.** Place `btop.conf` next to `btop.exe` for portable mode, or let `btop` load and save `%APPDATA%\btop\btop.conf` automatically. Print a starter config with `btop --default-config`.
-- **Custom themes.** Searched in `--themes-dir`, exe-adjacent `themes\`, `%APPDATA%\btop\themes`, then the 10 embedded themes (`dracula`, `tokyo-night`, `gruvbox_dark_v2`, `nord`, `onedark`, `kanagawa-wave`, `solarized_dark`, `monokai`, `everforest-dark-medium`, `adwaita-dark`).
+- **Panels and presets.** `1`..`4` toggle CPU/MEM/NET/PROC, `5`..`0` toggle GPU boxes (Windows), `p`/`P` cycle layout presets, `d` toggles disks, `i` toggles Disk I/O mode, `Tab` toggles Fleet View when `fleet_nodes` is configured.
+- **Fleet View.** `Up`/`Down` or `k`/`j` (plus mouse click/scroll) select a Node, `PageUp`/`PageDown` and `Home`/`g` / `End`/`G` scroll the Node list, `Tab` or `Esc` returns to local view, `Ctrl+L` forces full redraw, `q` quits.
+- **Processes and Services.** `e` tree view, `f` filter (`!` prefix for regex), `Enter` detail overlay, `u` pause, `F` follow, `t` graceful close (`SIGTERM` on Unix), `k` guarded terminate (`SIGKILL` on Unix), `N` priority class (Windows), `S` toggle Windows Services view (Windows).
+- **Menus and themes.** `Esc` / `m` Main menu, `o` / `F2` Options (live `color_theme` switcher), `h` / `F1` Help, `Ctrl+L` force full redraw, `Ctrl+R` reload config, `q` quit. Mouse click and scroll hit-testing works out of the box, with optional `vim_keys`.
+- **Config location.** Place `btop.conf` next to the binary for portable mode, or let `btop` / `btop-fleet` load and save `%APPDATA%\btop\btop.conf` (Windows) or `~/.config/btop-fleet/btop.conf` (`$XDG_CONFIG_HOME/btop-fleet/btop.conf` on Linux and macOS). Print a starter config with `btop --default-config`.
+- **Custom themes.** Searched in `--themes-dir`, exe-adjacent `themes/`, user config `themes/` (`%APPDATA%\btop\themes` or `~/.config/btop-fleet/themes`), then the 10 embedded themes (`dracula`, `tokyo-night`, `gruvbox_dark_v2`, `nord`, `onedark`, `kanagawa-wave`, `solarized_dark`, `monokai`, `everforest-dark-medium`, `adwaita-dark`).
 
 ## Local development
 
 ```powershell
-# Build (when needed) and launch btop.exe from the repo root
+# Build (when needed) and launch btop.exe from the repo root (Windows)
 .\run.ps1
-
-# Helpful run.ps1 options
 .\run.ps1 -Build                  # Force a fresh release build
-.\run.ps1 -DebugBuild             # Build and run the debug binary
 .\run.ps1 -Replay                 # Run against the dual-GPU replay fixture
-.\run.ps1 --update 1000           # Forward CLI flags to btop.exe
+
+# Build and run btop-fleet on Linux or macOS
+cargo run -p btop-fleet-cli --bin btop-fleet
 
 # Quality gates
 cargo fmt --all -- --check
@@ -232,23 +285,27 @@ cargo test --workspace
 
 ```text
 crates/
-  btop-sys/       # Hand-written NT/WDK FFI structs, compile-time layout assertions
-  btop-model/     # Platform-independent Snapshot, DataState, diagnostics, JSON Schema (no unsafe)
-  btop-config/    # btop.conf and .theme parsers, validation, defaults (no unsafe)
-  btop-collect/   # Collector trait, pure delta math, Windows collectors
-  btop-term/      # Grid, HitMap, VT diff encoder, InputSource, Windows VT console
-  btop-ui/        # Pure render(&Snapshot, &History, &UiState, &Config, Size) -> Grid (no unsafe)
+  btop-sys/       # Win32/NT FFI structs + compile-time layout assertions; guarded Unix signals
+  btop-model/     # Platform-independent Snapshot, NodeSample, DataState, diagnostics, schemas (no unsafe)
+  btop-config/    # btop.conf (incl. fleet_nodes) and .theme parsers, validation, defaults (no unsafe)
+  btop-collect/   # Collector trait, pure delta math, Windows native & Unix sysinfo collectors
+  btop-fleet/     # Read-only Tailscale Fleet Agent Ring, HTTP server, multi-node poller (no unsafe)
+  btop-term/      # Grid, HitMap, VT diff encoder, InputSource, Windows VT & Unix crossterm backends
+  btop-ui/        # Pure render(&Snapshot, ...) and render_fleet_frame(...) -> Grid (no unsafe)
 apps/
   btop-windows/   # btop.exe CLI (clap), thread wiring, headless JSON mode, startup hardening
+  btop-fleet/     # Cross-platform btop-fleet binary (non-colliding with upstream btop++)
 docs/
   SPEC.md         # Full functional specification
   ARCHITECTURE.md # System architecture, telemetry matrix, test and CI plan
   PARITY.md       # Upstream btop v1.4.8 config, CLI, keybinding, and theme parity map
+  fleet/          # Tailscale Fleet setup guide, systemd/launchd/Windows Task templates
   adr/            # Architecture Decision Records
 ```
 
 ## Documentation and contributing
 
+- [Tailscale Fleet Setup Guide](docs/fleet/README.md)
 - [Contributing Guide](CONTRIBUTING.md)
 - [Domain Glossary](GLOSSARY.md)
 - [Agent Instructions (AGENTS.md)](AGENTS.md) and [llms.txt](llms.txt)

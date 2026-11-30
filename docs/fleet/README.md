@@ -1,0 +1,131 @@
+# Tailscale Fleet setup
+
+Monitor Windows 11, Ubuntu, Arch/Omarchy, and Apple Silicon macOS machines from one terminal with zero central server, zero database, and zero root or Administrator privileges during normal operation.
+
+Each host runs a tiny read-only `Agent` (`btop agent` on Windows or `btop-fleet agent` on Linux and macOS) bound strictly to its Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`, default TCP `9127`). Any machine on the same tailnet pulls rolling `NodeSample` history on demand with `btop fleet` or `btop-fleet fleet`.
+
+## 1. Install the binary
+
+### Windows 11 x64 (`btop.exe`)
+
+```powershell
+irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 | iex
+```
+
+### Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh
+```
+
+Both installers verify the archive against `SHA256SUMS.txt` before extracting. Add `~/.local/bin` to your shell `PATH` on Unix if the installer prints a note.
+
+## 2. Enable unprivileged user-login autostart
+
+### Linux (Ubuntu and Arch/Omarchy, `systemd --user`)
+
+Copy [btop-fleet-agent.service](btop-fleet-agent.service) into `~/.config/systemd/user/` and enable it without `sudo`:
+
+```sh
+mkdir -p ~/.config/systemd/user
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/btop-fleet-agent.service \
+  -o ~/.config/systemd/user/btop-fleet-agent.service
+systemctl --user daemon-reload
+systemctl --user enable --now btop-fleet-agent.service
+systemctl --user status btop-fleet-agent.service
+```
+
+For headless servers that reboot without an interactive login session, enable user lingering once:
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+To remove the user service later:
+
+```sh
+systemctl --user disable --now btop-fleet-agent.service
+rm -f ~/.config/systemd/user/btop-fleet-agent.service
+systemctl --user daemon-reload
+```
+
+### Apple Silicon macOS (`launchd` user LaunchAgent)
+
+Render [dev.hemsoft.btop-fleet-agent.plist](dev.hemsoft.btop-fleet-agent.plist) with your absolute `$HOME` path (`launchd` does not expand `~`) and bootstrap it into your user GUI domain:
+
+```sh
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/dev.hemsoft.btop-fleet-agent.plist \
+  | sed "s|__HOME__|${HOME}|g" \
+  > ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
+plutil -lint ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
+launchctl print "gui/$(id -u)/dev.hemsoft.btop-fleet-agent"
+```
+
+To remove the LaunchAgent later:
+
+```sh
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist 2>/dev/null || true
+rm -f ~/Library/LaunchAgents/dev.hemsoft.btop-fleet-agent.plist
+```
+
+### Windows 11 x64 (user Scheduled Task + Tailscale firewall rule)
+
+Register the unprivileged logon Scheduled Task using [register-windows-agent-task.ps1](register-windows-agent-task.ps1) in a normal (non-Administrator) PowerShell window:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/register-windows-agent-task.ps1))) -StartNow
+```
+
+From a local clone, run `.\docs\fleet\register-windows-agent-task.ps1 -StartNow`. To unregister it later:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/docs/fleet/register-windows-agent-task.ps1))) -Unregister
+```
+
+Normal Agent operation requires zero Administrator privileges. However, Windows Defender Firewall blocks unsolicited inbound TCP connections by default. Run this single command once in an **Administrator** PowerShell prompt to allow TCP port `9127` strictly from Tailscale IPv4 (`100.64.0.0/10`) and Tailscale IPv6 (`fd7a:115c:a1e0::/48`) peers:
+
+```powershell
+New-NetFirewallRule -DisplayName "btop Fleet Agent (Tailscale)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9127 -RemoteAddress "100.64.0.0/10","fd7a:115c:a1e0::/48" -Profile Any
+```
+
+To remove the firewall rule later (Administrator PowerShell):
+
+```powershell
+Remove-NetFirewallRule -DisplayName "btop Fleet Agent (Tailscale)"
+```
+
+## 3. Configure `fleet_nodes` and open Fleet View
+
+Add your tailnet hostnames (MagicDNS) or Tailscale IPs to `btop.conf`:
+
+- Windows: `%APPDATA%\btop\btop.conf` (or portable `btop.conf` next to `btop.exe`)
+- Linux and macOS: `~/.config/btop-fleet/btop.conf` (or `$XDG_CONFIG_HOME/btop-fleet/btop.conf`)
+
+```ini
+fleet_nodes = "home,mini,air"
+```
+
+Note: on Linux hosts whose `/etc/hosts` maps the bare local hostname to `127.0.1.1`, use the host's Tailscale IP (`100.x.y.z`) or MagicDNS FQDN (`mini.<tailnet>.ts.net`) when polling the local machine from itself.
+
+Open Fleet View directly or press `Tab` from the local TUI whenever `fleet_nodes` is configured:
+
+```sh
+# Windows
+btop fleet
+btop fleet --nodes home,mini,air --json --diagnose
+
+# Linux / macOS
+btop-fleet fleet
+btop-fleet fleet --nodes home,mini,air --json --diagnose
+```
+
+Fleet View keys: `Up`/`Down` or `k`/`j` (plus mouse click/scroll) select a Node to inspect its rolling 10-minute CPU, RAM, Disk I/O, and Net I/O graphs, `PageUp`/`PageDown` and `Home`/`g` / `End`/`G` jump through Nodes, `Tab` or `Esc` returns to the local TUI (when toggled from local view), `Ctrl+L` redraws, and `q` quits.
+
+## Security model
+
+- **Tailscale-only bind.** `agent` auto-detects the local Tailscale interface address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) and refuses `0.0.0.0` or `::`. Pass `--bind 127.0.0.1:9127` for loopback-only testing.
+- **Read-only endpoint.** Only `GET /v1/samples` (with optional `?since_ms=<cursor>`) exists. No process lists, usernames, command lines, or full `Snapshot` structs cross the wire, and Fleet View never supports remote kill, service control, or command execution.
+- **In-memory Ring.** Samples stay in RAM (default 5-second cadence, 10-minute retention = 120 samples). Restarting the Agent clears history cleanly with zero disk files.

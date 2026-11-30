@@ -1,33 +1,50 @@
 # btop-windows
 
-> Fast, zero-driver, native Windows 11 x64 terminal resource monitor written in Rust, shipping as `btop.exe` with modern btop++ (v1.4.8) UX, multi-GPU telemetry, and Windows Services controls.
+> Fast, zero-driver terminal resource monitor written in Rust, shipping as `btop.exe` on Windows 11 x64 (native multi-GPU + Windows Services) and `btop-fleet` on Linux x64/ARM64 static musl and Apple Silicon macOS, with peer-to-peer read-only Tailscale Fleet View.
 
-## Quick install (Windows 11 x64)
+## Quick install
 
-- One-line PowerShell install (user-level, no Admin, verifies SHA-256, adds `btop.exe` to User PATH):
+- Windows 11 x64 (`btop.exe`, user-level, no Admin, verifies SHA-256, adds to User PATH):
   `irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1 | iex`
-- Uninstall:
-  `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1))) -Uninstall` (or `.\install.ps1 -Uninstall`)
-- Portable archive: download `btop-windows-<tag>-x86_64-windows.zip` and `SHA256SUMS.txt` from https://github.com/hemsoft-dev/btop-windows/releases
-- Run from source checkout: `.\run.ps1` (auto-builds `target\x86_64-pc-windows-msvc\release\btop.exe` when needed)
+- Windows uninstall:
+  `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.ps1))) -Uninstall`
+- Linux x64/ARM64 (Ubuntu, Omarchy) and Apple Silicon macOS (`btop-fleet`, user-level `~/.local/bin`, no sudo, verifies SHA-256):
+  `curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh`
+- Unix uninstall (preserves `~/.config/btop-fleet`):
+  `curl -fsSL https://raw.githubusercontent.com/hemsoft-dev/btop-windows/main/install.sh | sh -s -- --uninstall`
+- Release archives + unified `SHA256SUMS.txt` at https://github.com/hemsoft-dev/btop-windows/releases:
+  `btop-windows-<tag>-x86_64-windows.zip`, `btop-fleet-<tag>-x86_64-linux-musl.tar.gz`, `btop-fleet-<tag>-aarch64-linux-musl.tar.gz`, `btop-fleet-<tag>-aarch64-macos.tar.gz`
+- Run from source checkout: `.\run.ps1` (Windows) or `cargo run -p btop-fleet-cli --bin btop-fleet` (Linux/macOS)
 
 ## Runtime profile
 
-- Executable: `btop.exe` (single 4.0 MiB static-CRT x64 binary, zero `vc_redist`, zero kernel drivers)
-- Target environment: English Windows 11 (23H2+) x64 in Windows Terminal (24-bit TrueColor, UTF-8, Braille/Block graphs)
-- Privileges: Runs non-elevated for all telemetry (including DXGI/WDDM GPU and optional `System32\nvml.dll` NVIDIA sensors); Administrator is required only to Start/Stop Windows Services
-- Config file: Portable `btop.conf` next to `btop.exe` if present, otherwise `%APPDATA%\btop\btop.conf` (override with `-c <file>`, generate starter with `btop --default-config`)
-- Themes: 10 Apache-2.0 `.theme` files embedded in `btop.exe`; custom themes searched in `--themes-dir`, exe-adjacent `themes\`, then `%APPDATA%\btop\themes`
+- Executables: `btop.exe` on Windows 11 x64 (static-CRT `+crt-static`, 11 inbox Windows system DLLs, zero `vc_redist`, zero kernel drivers); `btop-fleet` on Linux x64/ARM64 (static musl, zero `PT_INTERP` / `DT_NEEDED`) and Apple Silicon macOS (Mach-O arm64, Apple system libraries only)
+- Target environments: English Windows 11 (23H2+) x64 in Windows Terminal; Ubuntu, Arch/Omarchy, and Apple Silicon macOS in UTF-8 24-bit TrueColor terminals
+- Privileges: Non-elevated for all telemetry and Fleet Agent operation; Administrator required on Windows only to Start/Stop Windows Services or create the optional Tailscale-scoped Windows Firewall rule
+- Config file: Portable `btop.conf` adjacent to binary if present, otherwise `%APPDATA%\btop\btop.conf` (Windows) or `$XDG_CONFIG_HOME/btop-fleet/btop.conf` / `~/.config/btop-fleet/btop.conf` (Unix); override with `-c <file>`, generate starter with `--default-config`
+- Themes: 10 Apache-2.0 `.theme` files embedded in each binary; custom themes searched in `--themes-dir`, exe-adjacent `themes/`, then user config `themes/`
 - Useful TUI CLI flags: `-c/--config`, `-f/--filter`, `-p/--preset <0-9>`, `-u/--update <ms>`, `--themes-dir <dir>`, `--default-config`, `--record <file>`, `--replay <file>`, `-V/--version`, `-h/--help`
+
+## Tailscale Fleet Agent and Fleet View (permanently read-only)
+
+- Start Agent (auto-detects local Tailscale IP `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, never binds `0.0.0.0`, default TCP `9127`):
+  `btop agent [--port <1-65535> | --bind <IP:PORT>] [--interval <1-60>] [--retention <1-60>]` (or `btop-fleet agent`)
+- HTTP contract: `GET /v1/samples[?since_ms=<cursor>]` returning compact `NodeSample` points from a RAM-only `Ring` (zero usernames, process lists, command lines, or remote control endpoints)
+- Interactive Fleet View (or press `Tab` from local TUI when `fleet_nodes` is set in `btop.conf`):
+  `btop fleet [--nodes host1,host2[:port]]` (or `btop-fleet fleet`)
+- Headless Fleet JSON + deterministic diagnostics:
+  `btop fleet [--nodes <list>] --json [--pretty] [--diagnose] [--timeout-ms <100-30000>]`
+- Fleet JSON Schema (Draft 2020-12): `btop --schema fleet`
+- Unprivileged user-login autostart templates (`systemd --user`, macOS `launchd` LaunchAgent, Windows user Scheduled Task + Tailscale firewall rule): [docs/fleet/README.md](https://github.com/hemsoft-dev/btop-windows/blob/main/docs/fleet/README.md)
 
 ## Headless JSON CLI (non-interactive / agent workflows)
 
-`btop.exe` supports direct JSON output without a TTY, using one persistent collector and explicit `DataState` tagged unions (`available`, `stale`, `warming_up`, `denied`, `unavailable`):
+Both `btop.exe` and `btop-fleet` support direct JSON output without a TTY, using one persistent collector and explicit `DataState` tagged unions (`available`, `stale`, `warming_up`, `denied`, `unavailable`):
 
-- Inspect contract (Draft 2020-12 JSON Schema, no live collection): `btop --schema [all|snapshot|summary|diagnose|error]`
+- Inspect contract (Draft 2020-12 JSON Schema, no live collection): `btop --schema [all|snapshot|summary|diagnose|error|fleet]`
 - Subsystem snapshot (default `--sample-ms 500` live warmup, `0` for instant static read): `btop --json --sections cpu,mem,disks,net,procs,services,gpus,battery [--sample-ms <0-10000>] [--pretty]`
 - Process tree and filtering: `btop --json --sections procs --tree --sort <cpu|mem|pid|name|threads|io> [--reverse] [--top <N>] [--pid <PID>] [--filter <substr|!regex>]`
-- Windows Services filter: `btop --json --sections services --services-state <all|running|stopped> [--filter <substr|!regex>]`
+- Windows Services filter (Windows): `btop --json --sections services --services-state <all|running|stopped> [--filter <substr|!regex>]`
 - NDJSON streaming (`--count 0` streams until `Ctrl+C` or broken pipe): `btop --json --sections cpu,mem,gpus --count <N> --interval-ms <100-60000>`
 - Time-window spike summary (`min`/`avg`/`p95`/`max`, top processes, optional scalar series): `btop --json --summary [--window-ms <100-300000>] [--count <N>] [--interval-ms <100-60000>] [--include-series]`
 - Deterministic health and bottleneck diagnostics (`healthy|warning|critical`, evaluated/skipped checks, evidence-backed findings): `btop --json --diagnose` (combinable with `--summary`, `--count`, and `--replay <file>`)
@@ -35,7 +52,8 @@
 
 ## Documentation index
 
-- [README.md](https://github.com/hemsoft-dev/btop-windows/blob/main/README.md): User overview, installation, keybindings, configuration, and local development
+- [README.md](https://github.com/hemsoft-dev/btop-windows/blob/main/README.md): User overview, installation, Fleet View, keybindings, configuration, and local development
+- [docs/fleet/README.md](https://github.com/hemsoft-dev/btop-windows/blob/main/docs/fleet/README.md): Tailscale Fleet Agent onboarding, unprivileged autostart templates, and Windows firewall rule
 - [CONTRIBUTING.md](https://github.com/hemsoft-dev/btop-windows/blob/main/CONTRIBUTING.md): Contributor guide, crate architecture, safety invariants, and PR validation gates
 - [AGENTS.md](https://github.com/hemsoft-dev/btop-windows/blob/main/AGENTS.md): Authoritative AI coding agent boundaries, v1 scope, and non-negotiable invariants
 - [docs/SPEC.md](https://github.com/hemsoft-dev/btop-windows/blob/main/docs/SPEC.md): Functional specification and Windows telemetry semantics
