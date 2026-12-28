@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to the same pull request cancels the superseded run; pushes to main always finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -37,6 +42,9 @@ jobs:
 
   macos-arm64:
     name: macOS arm64 (clippy, workspace tests, btop-fleet smoke)
+    # macos-latest is Apple Silicon. Keep this gate on main: GitHub-hosted macOS
+    # queue waits dominate PR p90, while the job itself finishes in about a minute.
+    if: github.event_name == 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

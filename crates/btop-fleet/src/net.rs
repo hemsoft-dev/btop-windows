@@ -115,10 +115,8 @@ pub const fn is_allowed_peer_ip(peer: IpAddr, bind_ip: IpAddr) -> bool {
     let bind = canonicalize_ip(bind_ip);
     if bind.is_loopback() {
         peer.is_loopback()
-    } else if is_tailscale_ip(bind) {
-        is_tailscale_ip(peer)
     } else {
-        false
+        is_tailscale_ip(bind) && is_tailscale_ip(peer)
     }
 }
 
